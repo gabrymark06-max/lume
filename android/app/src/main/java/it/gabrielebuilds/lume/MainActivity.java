@@ -10,6 +10,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.ServiceWorkerClient;
 import android.webkit.ServiceWorkerController;
 import android.webkit.ValueCallback;
@@ -21,7 +22,10 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 
-/** Contenitore HTTPS senza SDK ads o bridge JavaScript verso il dispositivo. */
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** Contenitore HTTPS senza SDK ads; l'unico bridge JavaScript scarica pagine pubbliche per il cloud di Lume. */
 public class MainActivity extends Activity {
     private WebView web;
     private FrameLayout container;
@@ -29,6 +33,22 @@ public class MainActivity extends Activity {
     private WebChromeClient.CustomViewCallback fullscreenCallback;
     private ValueCallback<Uri[]> fileCallback;
     private boolean tv;
+    private String host;
+    private final ExecutorService pages = Executors.newFixedThreadPool(4);
+
+    /** Cloudflare nega alcune pagine a Vercel: le scarica il dispositivo e cloud-client.js le rimanda al cloud. */
+    final class PageBridge {
+        @JavascriptInterface public void fetchPage(int id, String url, String headers) {
+            web.post(() -> {
+                Uri page = Uri.parse(String.valueOf(web.getUrl()));
+                if (!"https".equals(page.getScheme()) || !host.equals(page.getHost())) return;
+                pages.execute(() -> {
+                    String result = NativeMedia.fetchPage(url, headers);
+                    web.post(() -> web.evaluateJavascript("window.__lumePage(" + id + "," + result + ")", null));
+                });
+            });
+        }
+    }
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -49,7 +69,8 @@ public class MainActivity extends Activity {
         if(tv) settings.setUserAgentString(settings.getUserAgentString()+" LumeTV/0.3");
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web,false);
-        String host=Uri.parse(BuildConfig.BASE_URL).getHost();
+        host=Uri.parse(BuildConfig.BASE_URL).getHost();
+        web.addJavascriptInterface(new PageBridge(),"LumeNative");
         ServiceWorkerController.getInstance().setServiceWorkerClient(new ServiceWorkerClient(){
             @Override public WebResourceResponse shouldInterceptRequest(WebResourceRequest request){return NativeMedia.intercept(request,host);}
         });
@@ -96,7 +117,7 @@ public class MainActivity extends Activity {
     }
     @Override protected void onSaveInstanceState(Bundle state){super.onSaveInstanceState(state);web.saveState(state);}
     @Override protected void onPause(){web.evaluateJavascript("document.querySelector('#video')?.pause()",null);CookieManager.getInstance().flush();super.onPause();}
-    @Override protected void onDestroy(){if(web!=null)web.destroy();super.onDestroy();}
+    @Override protected void onDestroy(){pages.shutdownNow();if(web!=null)web.destroy();super.onDestroy();}
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
         if(request==10&&fileCallback!=null){fileCallback.onReceiveValue(result==RESULT_OK&&data!=null?new Uri[]{data.getData()}:null);fileCallback=null;}

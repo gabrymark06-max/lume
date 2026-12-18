@@ -1,6 +1,7 @@
 package it.gabrielebuilds.lume;
 
 import android.net.Uri;
+import android.util.Base64;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 
@@ -15,10 +16,15 @@ import java.net.InetAddress;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.GZIPOutputStream;
+
+import org.json.JSONException;
+import org.json.JSONObject;
 
 /**
  * Scarica video e locandine dal dispositivo invece che dal proxy Vercel, con gli stessi header
@@ -80,6 +86,63 @@ final class NativeMedia {
         }
         if (connection != null) connection.disconnect();
         return null;
+    }
+
+    /**
+     * Pagina che Cloudflare nega a Vercel, scaricata dal dispositivo con gli header di source_headers
+     * in server.py. Risposta JSON per window.__lumePage: final, type e body (gzip+base64), oppure error.
+     */
+    static String fetchPage(String target, String headersJson) {
+        try {
+            JSONObject headers = new JSONObject(headersJson);
+            for (int hop = 0; hop < 7; hop++) {
+                URL url = new URL(target);
+                if (!publicUrl(url)) return error("Gli indirizzi di rete privata o locale non sono sorgenti ammesse.");
+                HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+                try {
+                    connection.setInstanceFollowRedirects(false);
+                    connection.setConnectTimeout(7000);
+                    connection.setReadTimeout(18000);
+                    for (Iterator<String> names = headers.keys(); names.hasNext(); ) {
+                        String name = names.next();
+                        connection.setRequestProperty(name, headers.getString(name));
+                    }
+                    int status = connection.getResponseCode();
+                    String location = connection.getHeaderField("Location");
+                    if (status >= 300 && status < 400 && location != null) {
+                        target = new URL(url, location).toString();
+                        continue;
+                    }
+                    if (status >= 400) return error("La sorgente nega l’accesso anche dal dispositivo (HTTP " + status + ").");
+                    ByteArrayOutputStream packed = new ByteArrayOutputStream();
+                    try (InputStream in = connection.getInputStream(); GZIPOutputStream out = new GZIPOutputStream(packed)) {
+                        byte[] buffer = new byte[65536];
+                        long size = 0;
+                        for (int n; (n = in.read(buffer)) != -1; ) {
+                            size += n;
+                            if (size > 8 * 1024 * 1024) return error("Documento troppo grande: massimo 8 MB per un catalogo.");
+                            out.write(buffer, 0, n);
+                        }
+                    }
+                    String type = connection.getContentType();
+                    return new JSONObject().put("final", target).put("type", type == null ? "" : type)
+                            .put("body", Base64.encodeToString(packed.toByteArray(), Base64.NO_WRAP)).toString();
+                } finally {
+                    connection.disconnect();
+                }
+            }
+            return error("Troppi reindirizzamenti della sorgente.");
+        } catch (IOException | JSONException | RuntimeException e) {
+            return error("Connessione non riuscita o scaduta dal dispositivo.");
+        }
+    }
+
+    private static String error(String message) {
+        try {
+            return new JSONObject().put("error", message).toString();
+        } catch (JSONException e) {
+            return "{\"error\":\"Pagina non disponibile.\"}";
+        }
     }
 
     private static String header(WebResourceRequest request, String name) {
