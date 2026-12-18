@@ -21,6 +21,10 @@ Il player cloud usa manifest e segmenti in richieste separate con risposte strea
 
 Font Mulish e HLS.js sono ridistribuiti con le rispettive licenze in `web/vendor/`. Immagini e metadati dei cataloghi vengono letti a runtime, non forniti come libreria multimediale. Analisi e screenshot dell'app originale sono esclusi dalla distribuzione.
 
+### iPhone e iPad: Lume dal PC di casa
+
+Safari non può scaricare le pagine al posto di Vercel, quindi su iOS si usa il PC di casa: `python scripts/casa.py` avvia lo stesso servizio online (codice di accesso, sincronizzazione con la TV, nessuna funzione del PC esposta) su `127.0.0.1:8795`, e `tailscale serve --bg --https=443 http://127.0.0.1:8795` lo pubblica in HTTPS solo nella rete Tailscale (`https://<pc>.<tailnet>.ts.net`). Pagine e video partono dall'IP di casa: niente 403 di Cloudflare e niente quota Vercel (`LUME_TRAFFIC_LIMIT_GB=0`). Serve il PC acceso; fuori casa il video usa l'upload della linea di casa.
+
 ## Versione 0.2: interfaccia e funzioni ampliate
 
 Questa sezione aggiorna la consegna iniziale riportata sotto. Riferimento misurato nell'app Veezie ospite: 30 screenshot originali in reference-parity e matrice PARITA.md. Nome/identità dell'app restano Lume, ricostruzione non ufficiale.

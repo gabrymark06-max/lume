@@ -282,7 +282,7 @@ TRAFFIC_LOCK = threading.Lock()
 
 
 def count_traffic(size):
-    if not os.environ.get('LUME_DATABASE_URL'):
+    if not os.environ.get('LUME_DATABASE_URL') or TRAFFIC_LIMIT <= 0:  # 0 = server di casa, fuori dalla quota Vercel
         return
     with TRAFFIC_LOCK:
         TRAFFIC['pending'] += size
@@ -303,7 +303,7 @@ def count_traffic(size):
 
 
 def traffic_over_limit():
-    if not os.environ.get('LUME_DATABASE_URL'):
+    if not os.environ.get('LUME_DATABASE_URL') or TRAFFIC_LIMIT <= 0:
         return False
     with TRAFFIC_LOCK:
         if time.time() - TRAFFIC['read'] < 60:
