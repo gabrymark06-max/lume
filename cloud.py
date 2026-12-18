@@ -60,7 +60,7 @@ async def protect(request: Request, call_next):
     if path != '/api/session' and not valid_session(request.cookies.get(COOKIE, '')):
         return JSONResponse({'error': 'Inserisci il codice di accesso a Lume.'}, status_code=401)
     response = await call_next(request)
-    response.headers['Cache-Control'] = 'no-store'
+    response.headers.setdefault('Cache-Control', 'no-store')
     response.headers['X-Content-Type-Options'] = 'nosniff'
     return response
 
@@ -115,7 +115,7 @@ def clean_state(value):
             if not isinstance(value[key], dict):
                 raise ValueError('Impostazioni non valide.')
             state[key] = copy.deepcopy(value[key])
-    for key in ('active_profile', 'list_url', 'last_refresh'):
+    for key in ('active_profile', 'list_url', 'last_refresh', 'last_list_refresh', 'list_error'):
         if key in value:
             state[key] = copy.deepcopy(value[key])
     for channel in state['channels']:
@@ -138,6 +138,17 @@ class Bridge(engine.Handler):
         self.result, self.status = body, status
 
 
+def sync_watching_state(state, deleted=()):
+    if not os.environ.get('LUME_DATABASE_URL'):
+        return
+    import watching as shared
+    try:
+        shared.sync_state(state, deleted)
+    except Exception as exc:
+        # Una caduta dell'archivio non deve interrompere il film o perdere lo stato locale.
+        print('Sincronizzazione RPC non disponibile:', type(exc).__name__, flush=True)
+
+
 def dispatch(envelope):
     path, method = envelope.get('path', ''), envelope.get('method', 'GET')
     if not isinstance(path, str) or urlsplit(path).path not in ALLOWED or not path.startswith('/api/') or method not in ('GET', 'POST', 'DELETE'):
@@ -153,16 +164,23 @@ def dispatch(envelope):
     payload = envelope.get('data', {})
     if not isinstance(payload, dict):
         raise ValueError('Dati non validi.')
+    pages = envelope.get('pages') if envelope.get('relay') is True else None
+    if pages is not None and not (isinstance(pages, dict) and len(pages) <= 60 and all(isinstance(k, str) for k in pages)):
+        raise ValueError('Pagine del dispositivo non valide.')
     if route == '/api/settings':
         settings = payload.get('settings', payload)
         if isinstance(settings, dict) and 'default_player' in settings:
             settings['default_player'] = 'integrated'
+    if route in ('/api/state', '/api/home', '/api/history'):
+        sync_watching_state(state)
+    previous_history = {row.get('media', row).get('url') for row in state.get('history', [])}
     # Le vecchie API usano globali. Il lock copre l'intera operazione e il ripristino:
     # due sessioni concorrenti non possono condividere profili o progressi.
     with RPC_LOCK, tempfile.TemporaryDirectory(prefix='lume-rpc-') as directory:
-        previous = {key: getattr(engine, key) for key in ('STATE', 'FEATURES', 'CATALOG_FEATURES', 'INTEGRATIONS', 'DATA', 'STATE_FILE', 'save_state')}
+        previous = {key: getattr(engine, key) for key in ('STATE', 'FEATURES', 'CATALOG_FEATURES', 'INTEGRATIONS', 'DATA', 'STATE_FILE', 'save_state', 'RELAY', 'NEEDED')}
         try:
             engine.STATE, engine.FEATURES, engine.CATALOG_FEATURES, engine.INTEGRATIONS = state, None, None, None
+            engine.RELAY, engine.NEEDED = pages, {}
             engine.DATA = Path(directory)
             engine.STATE_FILE = engine.DATA / 'state.json'
             engine.save_state = lambda: None
@@ -175,6 +193,16 @@ def dispatch(envelope):
                 bridge.do_GET()
             else:
                 bridge.mutate(method)
+            if bridge.status == 200 and (route == '/api/progress' or route == '/api/history' and method != 'GET'):
+                remaining = {row.get('media', row).get('url') for row in engine.STATE.get('history', [])}
+                deleted = previous_history - remaining if route == '/api/history' and method == 'DELETE' else ()
+                sync_watching_state(engine.STATE, deleted)
+                if route == '/api/history':
+                    bridge.result = {'items': copy.deepcopy(engine.STATE.get('history', [])),
+                                     'progress': copy.deepcopy(engine.STATE.get('progress', {}))}
+            if engine.NEEDED:
+                # Cloudflare rifiuta Vercel: l'app scarica queste pagine e ripete la stessa richiesta.
+                return {'need': [{'url': url, 'headers': headers} for url, headers in list(engine.NEEDED.items())[:20]]}, 409
             state = copy.deepcopy(engine.STATE)
             state.pop('library_paths', None)
             state.pop('downloads', None)
@@ -189,16 +217,30 @@ def dispatch(envelope):
 @app.post('/api/cloud')
 async def rpc(request: Request):
     try:
-        body = await bounded_json(request)
+        body = await bounded_json(request, 4_000_000)  # Vercel accetta al massimo 4,5 MB
         result, status = await run_in_threadpool(dispatch, body)
         return JSONResponse(result, status_code=status)
     except (ValueError, TypeError, KeyError) as exc:
         return JSONResponse({'error': str(exc)}, status_code=422)
 
 
+@app.post('/api/watching')
+async def watching(request: Request):
+    import watching as shared
+    try:
+        data = await bounded_json(request)
+        result = await run_in_threadpool(shared.sync, data)
+        return JSONResponse(result)
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return JSONResponse({'error': 'Dati di sincronizzazione non validi.'}, status_code=400)
+    except Exception as exc:
+        print('Sincronizzazione non disponibile:', type(exc).__name__, flush=True)
+        return JSONResponse({'error': 'Sincronizzazione temporaneamente non disponibile. I progressi restano salvati sul dispositivo.'}, status_code=503)
+
+
 def remote_media(url, referer, requested_range, image):
     headers = {'Range': requested_range} if requested_range and not image else {}
-    response = engine.request_url(url, referer, stream=True, extra=headers)
+    response = engine.request_url(url, referer, stream=True, extra=headers, media=not image)
     ctype = response.headers.get('content-type', '').lower()
     if image and not ctype.startswith('image/'):
         response.close()
@@ -210,6 +252,7 @@ def remote_media(url, referer, requested_range, image):
                 raw.extend(chunk)
                 if len(raw) > 2_000_000:
                     raise engine.SourceError('Manifest troppo grande.')
+            count_traffic(len(raw))
             return Response(engine.rewrite_hls(raw.decode('utf-8-sig'), response.url, referer), media_type='application/vnd.apple.mpegurl')
         finally:
             response.close()
@@ -223,13 +266,66 @@ def remote_media(url, referer, requested_range, image):
                 yield chunk
         finally:
             response.close()
+            count_traffic(size)
     forwarded = {key: response.headers[key] for key in ('Content-Range', 'Accept-Ranges') if key in response.headers}
+    if image:
+        # L'URL di una locandina non cambia contenuto: il dispositivo la riusa invece di riscaricarla da Vercel.
+        forwarded['Cache-Control'] = 'private, max-age=604800, immutable'
     return StreamingResponse(chunks(), status_code=response.status_code, media_type=ctype or 'application/octet-stream', headers=forwarded)
+
+
+# Piano Hobby: oltre 10 GB di Fast Origin Transfer in 30 giorni Vercel mette in pausa tutto il team
+# e non lo riattiva da solo. Video e immagini si fermano prima, il resto del sito continua.
+TRAFFIC_LIMIT = int(float(os.environ.get('LUME_TRAFFIC_LIMIT_GB', '9')) * 1_000_000_000)
+TRAFFIC = {'pending': 0, 'flushed': time.time(), 'total': 0, 'read': 0.0}
+TRAFFIC_LOCK = threading.Lock()
+
+
+def count_traffic(size):
+    if not os.environ.get('LUME_DATABASE_URL'):
+        return
+    with TRAFFIC_LOCK:
+        TRAFFIC['pending'] += size
+        if TRAFFIC['pending'] < 20_000_000 and time.time() - TRAFFIC['flushed'] < 300:
+            return
+        pending, TRAFFIC['pending'], TRAFFIC['flushed'] = TRAFFIC['pending'], 0, time.time()
+    import watching
+    try:
+        with watching.connect() as connection:
+            connection.execute('''insert into lume.traffic (day, bytes) values (current_date, %s)
+                                  on conflict (day) do update set bytes = lume.traffic.bytes + excluded.bytes''', (pending,))
+        with TRAFFIC_LOCK:
+            TRAFFIC['total'] += pending
+    except Exception as exc:
+        with TRAFFIC_LOCK:
+            TRAFFIC['pending'] += pending  # ritentato alla prossima richiesta
+        print('Contatore traffico non disponibile:', type(exc).__name__, flush=True)
+
+
+def traffic_over_limit():
+    if not os.environ.get('LUME_DATABASE_URL'):
+        return False
+    with TRAFFIC_LOCK:
+        if time.time() - TRAFFIC['read'] < 60:
+            return TRAFFIC['total'] + TRAFFIC['pending'] >= TRAFFIC_LIMIT
+    import watching
+    try:
+        with watching.connect() as connection:
+            total = connection.execute('select coalesce(sum(bytes), 0) from lume.traffic where day > current_date - 30').fetchone()[0]
+    except Exception as exc:
+        # Un contatore irraggiungibile non deve fermare il film.
+        print('Contatore traffico non disponibile:', type(exc).__name__, flush=True)
+        return False
+    with TRAFFIC_LOCK:
+        TRAFFIC.update(total=int(total), read=time.time())
+        return TRAFFIC['total'] + TRAFFIC['pending'] >= TRAFFIC_LIMIT
 
 
 @app.get('/api/media')
 @app.get('/api/image')
 def media(request: Request, url: str, referer: str = ''):
+    if traffic_over_limit():
+        return JSONResponse({'error': 'Limite mensile di traffico online raggiunto: guarda dall’app Android/TV o riprova tra qualche giorno.'}, status_code=429)
     try:
         return remote_media(url, referer, request.headers.get('range', ''), request.url.path.endswith('image'))
     except (engine.SourceError, ValueError):

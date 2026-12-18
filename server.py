@@ -17,6 +17,8 @@ import subprocess
 import threading
 import time
 import unicodedata
+import zlib
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 
@@ -35,19 +37,67 @@ FEATURES = None
 CATALOG_FEATURES = None
 INTEGRATIONS = None
 HTTP_PORT = 8766
+WATCHING_SESSION = requests.Session()
+WATCHING_LOCK = threading.Lock()
 
 
 class SourceError(Exception):
     pass
 
 
-def public_url(url):
+class DeniedError(SourceError):
+    """HTTP 401/403: dal cloud la pagina si può chiedere all'app Android."""
+
+
+# Solo nelle RPC cloud dell'app: pagine già scaricate dal dispositivo e pagine da chiedergli.
+RELAY = None
+NEEDED = {}
+
+
+def sync_watching(data):
+    base = 'https://lume-puce-nine.vercel.app'
+    code_file = Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'Lume' / 'cloud-access.txt'
+    if not code_file.is_file():
+        raise SourceError('Per sincronizzare il PC, salva il codice di Lume in %LOCALAPPDATA%/Lume/cloud-access.txt.')
+    with WATCHING_LOCK:
+        try:
+            response = WATCHING_SESSION.post(base + '/api/watching', json=data, headers={'Origin':base}, timeout=(5,15))
+            if response.status_code == 401:
+                login = WATCHING_SESSION.post(base + '/api/session', json={'code':code_file.read_text(encoding='utf-8').strip()}, headers={'Origin':base}, timeout=(5,10))
+                if not login.ok:
+                    raise SourceError('Il codice cloud salvato sul PC non è valido.')
+                response = WATCHING_SESSION.post(base + '/api/watching', json=data, headers={'Origin':base}, timeout=(5,15))
+            result = response.json()
+            if not response.ok:
+                raise SourceError(result.get('error') or 'Sincronizzazione non disponibile.')
+        except (requests.RequestException, ValueError, OSError) as exc:
+            raise SourceError('Sincronizzazione non disponibile. I progressi restano sul PC.') from exc
+    with LOCK:
+        profile = next((item for item in STATE.get('profiles',[]) if item['id'] == STATE.get('active_profile')), None)
+        name = unicodedata.normalize('NFKC', profile['name'] if profile else 'Principale').strip().lower()
+        if name == data.get('profile'):
+            progress = {url:value for url,value in STATE.get('progress',{}).items() if not url.startswith(('http://','https://'))}
+            history = [row for row in STATE.get('history',[]) if not row.get('media',row).get('url','').startswith(('http://','https://'))]
+            for row in result['entries']:
+                if row.get('deleted'):
+                    continue
+                progress[row['url']] = {'position':row['position'],'duration':row['duration']}
+                if row.get('media',{}).get('title'):
+                    history.append({'media':row['media'],'watched':row['watched'],'watched_at':row['updated_at']/1000})
+            STATE.update(progress=progress,history=history)
+            if profile:
+                profile.setdefault('data',{}).update(progress=progress,history=history)
+            save_state()
+    return result
+
+
+def public_url(url, *, media=False):
     url = str(url).strip()
     p = urlsplit(url)
     if p.scheme not in ('http', 'https') or not p.hostname or p.username or p.password:
         raise SourceError('Serve un indirizzo HTTP o HTTPS pubblico, senza credenziali.')
-    if p.port not in (None, 80, 443):
-        raise SourceError('Le sorgenti devono usare le porte HTTP/HTTPS standard.')
+    if p.port not in (None, 80, 443) and not (media and p.scheme == 'https' and p.port == 8443):
+        raise SourceError(f'Il server della sorgente usa la porta {p.port}, che Lume non supporta.')
     try:
         addresses = socket.getaddrinfo(p.hostname, p.port or (443 if p.scheme == 'https' else 80), type=socket.SOCK_STREAM)
         if any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
@@ -57,7 +107,7 @@ def public_url(url):
     return url
 
 
-def request_url(url, referer='', stream=False, extra=None):
+def source_headers(url, referer='', extra=None):
     headers = {'User-Agent': UA, 'Accept': '*/*'}
     if referer and urlsplit(referer).scheme in ('http', 'https'):
         headers['Referer'] = referer
@@ -66,15 +116,19 @@ def request_url(url, referer='', stream=False, extra=None):
     # Protocollo osservato nel client nativo; nessuna challenge viene eseguita.
     if (urlsplit(url).hostname or '').endswith('.vidxgo.co') and source_kind(url) == 'embed':
         headers.pop('Origin', None)
-        if referer:
-            headers['Referer'] = origin(referer)
+        headers['Referer'] = origin(referer) if referer else 'https://v.vidxgo.co'
         headers['Sec-Fetch-Dest'] = 'iframe'
     elif (urlsplit(referer).hostname or '').endswith('.vidxgo.co'):
         headers['Referer'] = origin(referer)
         headers.update({'Sec-Fetch-Dest': 'empty', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Site': 'cross-site'})
     headers.update(extra or {})
+    return headers
+
+
+def request_url(url, referer='', stream=False, extra=None, *, media=False):
+    headers = source_headers(url, referer, extra)
     for _ in range(7):
-        public_url(url)
+        public_url(url, media=media)
         try:
             r = requests.get(url, headers=headers, timeout=(7, 18), allow_redirects=False, stream=True)
         except requests.RequestException as exc:
@@ -90,7 +144,7 @@ def request_url(url, referer='', stream=False, extra=None):
             status = r.status_code
             r.close()
             if status in (401, 403):
-                raise SourceError(f'La sorgente nega l’accesso (HTTP {status}). Nessun video riproducibile verificato.')
+                raise DeniedError(f'La sorgente nega l’accesso (HTTP {status}). Nessun video riproducibile verificato.')
             raise SourceError(f'La sorgente ha risposto HTTP {status}.')
         if stream:
             return r
@@ -101,27 +155,64 @@ def request_url(url, referer='', stream=False, extra=None):
                 if size > 8 * 1024 * 1024:
                     raise SourceError('Documento troppo grande: massimo 8 MB per un catalogo.')
                 chunks.append(chunk)
-            content = b''.join(chunks)
-            text = content.decode('utf-8', 'replace')
-            if text.count('\ufffd') > 20:
-                text = content.decode('windows-1252', 'replace')
-            title = re.search(r'<title[^>]*>(.*?)</title>', text, re.I | re.S)
-            title_text = title.group(1).lower() if title else ''
-            if r.headers.get('cf-mitigated') == 'challenge' or any(t in title_text for t in ('just a moment', 'attention required', 'verify you are human')):
-                raise SourceError('La sorgente richiede una verifica umana. Il controllo non viene aggirato.')
-            return text, r.url, r.headers.get('Content-Type', '')
+            return page_text(b''.join(chunks), r.headers.get('cf-mitigated') == 'challenge'), r.url, r.headers.get('Content-Type', '')
         finally:
             r.close()
     raise SourceError('Troppi reindirizzamenti della sorgente.')
 
 
+def page_text(content, challenge=False):
+    text = content.decode('utf-8', 'replace')
+    if text.count('\ufffd') > 20:
+        text = content.decode('windows-1252', 'replace')
+    title = re.search(r'<title[^>]*>(.*?)</title>', text, re.I | re.S)
+    title_text = title.group(1).lower() if title else ''
+    if challenge or any(t in title_text for t in ('just a moment', 'attention required', 'verify you are human')):
+        raise SourceError('La sorgente richiede una verifica umana. Il controllo non viene aggirato.')
+    return text
+
+
+def relayed(page):
+    """Pagina scaricata dall'app Android per conto del cloud: gzip+base64, stessi controlli di request_url."""
+    if not isinstance(page, dict) or page.get('error'):
+        raise SourceError(str(page.get('error')) if isinstance(page, dict) else 'Pagina del dispositivo non valida.')
+    final = page.get('final')
+    if not isinstance(final, str) or urlsplit(final).scheme not in ('http', 'https'):
+        raise SourceError('Pagina del dispositivo non valida.')
+    try:
+        inflater = zlib.decompressobj(31)
+        content = inflater.decompress(base64.b64decode(page.get('body', ''), validate=True), 8 * 1024 * 1024)
+    except (ValueError, TypeError, zlib.error) as exc:
+        raise SourceError('Pagina del dispositivo non valida.') from exc
+    if inflater.unconsumed_tail:
+        raise SourceError('Documento troppo grande: massimo 8 MB per un catalogo.')
+    return page_text(content), final, str(page.get('type', ''))
+
+
+def probe(url, referer='', extra=None):
+    try:
+        with request_url(url, referer, stream=True, extra=extra, media=True):
+            pass
+    except DeniedError:
+        # Nell'app il video lo scarica il dispositivo; se poi fallisce interviene il recupero automatico.
+        if RELAY is None:
+            raise
+
+
 def fetch(url, referer='', ttl=180):
+    if RELAY is not None and url in RELAY:
+        return relayed(RELAY[url])  # mai nella cache comune: arriva da un solo dispositivo
     key = (url, referer)
     with LOCK:
         cached = CACHE.get(key)
         if cached and time.time() - cached[0] < ttl:
             return cached[1]
-    value = request_url(url, referer)
+    try:
+        value = request_url(url, referer)
+    except DeniedError:
+        if RELAY is not None:
+            NEEDED[url] = source_headers(url, referer)
+        raise
     with LOCK:
         if len(CACHE) > 200:
             CACHE.clear()
@@ -229,6 +320,20 @@ def get_channel(cid):
     return c
 
 
+def current_address(url, channel):
+    """Titolo salvato su un canale uscito dalla lista: stesso percorso sul dominio attuale dello stesso sito."""
+    if channel.get('in_current_list') is not False:
+        return url, channel
+    site = lambda u: re.sub(r'[^a-z]', '', ((urlsplit(u).hostname or '').split('.')[-2:-1] or [''])[0])
+    with LOCK:
+        new = next((dict(c) for c in STATE['channels'] if c.get('in_current_list') is not False
+                    and c['id'] != channel['id'] and site(c['url']) == site(url)), None)
+    if not new or not site(url):
+        return url, channel
+    old = urlsplit(url)
+    return urljoin(new['url'], old.path + ('?' + old.query if old.query else '')), new
+
+
 def channel_mode(channel):
     h = urlsplit(channel['url']).hostname or ''
     if 'altadefinizion' in h or 'streaming-community' in h or 'streamingcommunity' in h:
@@ -298,8 +403,12 @@ def list_candidates(markup, url):
             if hasattr(sibling, 'get_text'):
                 chunks.append(sibling.get_text(' ', strip=True))
         text = '\n'.join(chunks)
+    elif markup.lstrip().startswith('<'):
+        soup = BeautifulSoup(markup, 'html.parser')
+        links = [link['href'] for link in soup.select('a[href^="https://"], a[href^="http://"]')]
+        text = '\n'.join([soup.get_text('\n'), *links])
     else:
-        text = BeautifulSoup(markup, 'html.parser').get_text('\n') if '<html' in markup[:500].lower() else markup
+        text = markup
     urls = re.findall(r'https?://[^\s<>"\[\]{}]+', text)
     return list(dict.fromkeys(u.rstrip('.,;)') for u in urls))[:80]
 
@@ -309,14 +418,7 @@ def add_channel(url, from_list=False):
     text, final, ctype = fetch(url, ttl=0)
     is_list = 'giardiniblog.it' in (urlsplit(final).hostname or '') or (any(t in ctype for t in ('text/plain', 'application/json')) and not '<html' in text[:300].lower())
     if is_list and not from_list:
-        candidates = list_candidates(text, final)
-        if not candidates:
-            raise SourceError('La pagina non contiene indirizzi di canali riconoscibili.')
-        with LOCK:
-            STATE['list_url'] = url
-        for candidate in candidates:
-            register(candidate, list_source=url)
-        save_state()
+        store_channel_list(text, final, url)
         return refresh_channels()
     register(final)
     save_state()
@@ -339,24 +441,53 @@ def register(url, list_source=''):
                                   'status': 'pending', 'error': '', 'count': 0, 'list_source': list_source})
 
 
-def refresh_channels(update_list=False):
-    list_error = None
-    if update_list and STATE.get('list_url'):
+def store_channel_list(markup, final, url, expected=None):
+    active = {}
+    for candidate in list_candidates(markup, final):
         try:
-            markup, final, _ = fetch(STATE['list_url'], ttl=0)
-            candidates = list_candidates(markup, final)
-            if not candidates:
-                raise SourceError('Nessun canale trovato: la lista precedente è stata conservata.')
-            for u in candidates:
-                register(u, list_source=STATE['list_url'])
-            # I canali spariti dalla lista non vengono eliminati, ma segnalati.
-            active = {origin(u) + '/' for u in candidates}
-            with LOCK:
-                for c in STATE['channels']:
-                    if c.get('list_source') == STATE['list_url']:
-                        c['in_current_list'] = c['url'] in active
-        except SourceError as exc:
-            list_error = str(exc)
+            parsed = urlsplit(candidate)
+            if (parsed.scheme in ('http', 'https') and parsed.hostname and not parsed.username
+                    and not parsed.password and parsed.port in (None, 80, 443)):
+                active.setdefault(origin(candidate) + '/', len(active))
+        except ValueError:
+            continue
+    if not active:
+        raise SourceError('Nessun canale valido: la lista precedente è stata conservata.')
+    with LOCK:
+        if expected is not None and STATE.get('list_url', LIST_URL) != expected:
+            return
+        for candidate in active:
+            register(candidate, list_source=url)
+        for channel in STATE['channels']:
+            if channel.get('list_source'):
+                channel['in_current_list'] = channel['url'] in active
+        STATE['channels'].sort(key=lambda channel: active.get(channel['url'], len(active)))
+        STATE.update(list_url=url, last_list_refresh=int(time.time()), list_error=None)
+        save_state()
+
+
+def sync_channel_list(url=None):
+    with LOCK:
+        current = STATE.get('list_url', LIST_URL)
+    source = current if url is None else url
+    if not isinstance(source, str):
+        raise SourceError('Serve un indirizzo per la lista automatica.')
+    try:
+        markup, final, _ = fetch(source, ttl=0)
+        store_channel_list(markup, final, source, expected=current if url is None else None)
+    except (SourceError, requests.RequestException, ValueError) as exc:
+        if url is not None:
+            raise SourceError(str(exc)) from exc
+        with LOCK:
+            if STATE.get('list_url', LIST_URL) == current:
+                STATE['list_error'] = str(exc)
+                save_state()
+    return get_state()
+
+
+def refresh_channels(update_list=False):
+    if update_list:
+        sync_channel_list()
     channels = get_state()['channels']
     def inspect(c):
         try:
@@ -372,7 +503,6 @@ def refresh_channels(update_list=False):
             if c:
                 c.update(status=status, error=error, count=count)
         STATE['last_refresh'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
-        STATE['list_error'] = list_error
         save_state()
     return get_state()
 
@@ -491,7 +621,7 @@ def detail(url, channel):
             if not isinstance(season, dict):
                 continue
             sn = season.get('number') or season.get('season_number')
-            for ep in season.get('episodes', []):
+            for ep in season.get('episodes') or []:
                 en = ep.get('number') or ep.get('episode_number')
                 if sn and en:
                     episodes.append({'label': f'S{sn} · E{en} — {ep.get("title") or ep.get("name") or "Episodio"}',
@@ -503,43 +633,52 @@ def detail(url, channel):
                 sn, en = value.split('-')
                 stem = re.sub(r'/\d+/\d+/?$', '', urlsplit(player_url).path)
                 episodes.append({'label': f'S{sn} · E{en}', 'url': origin(player_url) + stem + f'/{sn}/{en}?se=0', 'kind': 'embed'})
-    if not sources and player_url:
-        sources.append({'label': 'Player indicato dal canale', 'url': player_url, 'kind': 'embed'})
+    if player_url and not any(s['url'] == player_url for s in sources):
+        sources.append({'label': 'Player indicato dal canale' if not sources else 'Player alternativo', 'url': player_url, 'kind': 'embed'})
     result = {'title': title, 'url': final, 'poster': og('og:image'), 'description': description, 'year': '',
               'sources': list({s['url']: s for s in sources}.values()), 'episodes': episodes}
     return get_catalog_features().enrich_detail(result, markup, final, channel)
 
 
-def resolve(url, referer='', depth=0, visited=None):
+def resolve(url, referer='', depth=0, visited=None, *, fresh=False):
+    kind = source_kind(url)
+    if kind != 'embed':
+        # I manifest sono documenti interi. Per gli altri video basta verificare un intervallo.
+        headers = {'Range': 'bytes=0-1023'} if kind == 'video' else None
+        probe(url, referer, headers)
+        return [{'label': 'Video diretto', 'url': url, 'kind': kind, 'headers': {'Referer': referer}}]
     public_url(url)
-    if source_kind(url) != 'embed':
-        # Verifica una piccola porzione senza scaricare l'intero film.
-        r = request_url(url, referer, stream=True, extra={'Range': 'bytes=0-1023'})
-        r.close()
-        return [{'label': 'Video diretto', 'url': url, 'kind': source_kind(url), 'headers': {'Referer': referer}}]
     if depth > 3:
         raise SourceError('Il collegamento richiede ulteriori passaggi non supportati.')
     visited = visited or set()
     if url in visited:
         raise SourceError('La sorgente rimanda a un collegamento già visitato.')
     visited.add(url)
-    markup, final, ctype = fetch(url, referer, ttl=30)
+    markup, final, ctype = fetch(url, referer, ttl=0 if fresh else 30)
     if 'mpegurl' in ctype or markup.lstrip().startswith('#EXTM3U'):
         return [{'label': 'Stream HLS', 'url': final, 'kind': 'hls', 'headers': {'Referer': referer}}]
-    if (urlsplit(final).hostname or '').endswith('.vidxgo.co'):
-        parsed = parse_vidxgo(markup)
-        if parsed:
-            return parsed
-    found = extract_sources(markup, final)
-    direct = [s for s in found if s['kind'] in ('hls', 'video')]
-    if direct:
-        for s in direct:
-            s['headers'] = {'Referer': final}
-        return direct
     errors = []
-    for s in found[:5]:
+    found = extract_sources(markup, final)
+    direct = parse_vidxgo(markup) if (urlsplit(final).hostname or '').endswith('.vidxgo.co') else []
+    for source in found:
+        if source['kind'] in ('hls', 'video'):
+            direct.append({**source, 'headers': {'Referer': final}})
+    usable = []
+    for source in direct:
         try:
-            return resolve(s['url'], final, depth + 1, visited)
+            stream_url = public_url(source['url'], media=True)
+            if urlsplit(stream_url).port == 8443:
+                # Segnala un eventuale rifiuto del CDN prima di aprire il player.
+                stream_referer = source.get('headers', {}).get('Referer') or final
+                probe(stream_url, stream_referer)
+            usable.append(source)
+        except SourceError as exc:
+            errors.append(str(exc))
+    if usable:
+        return usable
+    for s in [source for source in found if source['kind'] == 'embed'][:5]:
+        try:
+            return resolve(s['url'], final, depth + 1, visited, fresh=fresh)
         except SourceError as exc:
             errors.append(str(exc))
     if errors:
@@ -552,7 +691,7 @@ def get_features():
     with LOCK:
         if FEATURES is None:
             from features import Features
-            FEATURES = Features({'state':STATE,'lock':LOCK,'save':save_state,'request':request_url,'resolve':resolve,
+            FEATURES = Features({'state':STATE,'lock':LOCK,'save':save_state,'request':partial(request_url, media=True),'resolve':resolve,
                                  'root':ROOT,'data_dir':DATA,'SourceError':SourceError,
                                  'media_proxy':lambda u,r:'http://127.0.0.1:'+str(HTTP_PORT)+'/api/media?'+urlencode({'url':u,'referer':r})})
     return FEATURES
@@ -648,7 +787,7 @@ class Handler(BaseHTTPRequestHandler):
                     results = list(pool.map(search, channels))
                 self.json_response({'items': [m for ms, _ in results for m in ms], 'errors': [e for _, e in results if e]})
             elif p.path == '/api/detail':
-                self.json_response(detail(args['url'], get_channel(args['channel'])))
+                self.json_response(detail(*current_address(args['url'], get_channel(args['channel']))))
             elif p.path in ('/api/media', '/api/image'):
                 self.proxy(args, image=p.path.endswith('image'))
             else:
@@ -682,10 +821,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            if length > (10*1024*1024 if urlsplit(self.path).path=='/api/backup' else 100000):
+            if length > (10*1024*1024 if urlsplit(self.path).path=='/api/backup' else 2_000_000 if urlsplit(self.path).path=='/api/watching' else 100000):
                 raise SourceError('Richiesta troppo grande.')
             data = json.loads(self.rfile.read(length) or '{}')
             path = urlsplit(self.path).path
+            if path == '/api/watching' and method == 'POST':
+                self.json_response(sync_watching(data))
+                return
             extra = get_features().dispatch(method,path,data)
             if extra is None and path.startswith('/api/integrations'):
                 extra = get_integrations().dispatch(method,path,data)
@@ -693,18 +835,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(extra)
                 return
             if path == '/api/channels' and method == 'POST':
-                result = add_channel(data['url'])
+                result = sync_channel_list(data['url']) if data.get('automatic') is True else add_channel(data['url'])
             elif path == '/api/channels' and method == 'DELETE':
                 with LOCK:
                     STATE['channels'] = [c for c in STATE['channels'] if c['id'] != data['id']]
                     save_state()
                 result = get_state()
             elif path == '/api/refresh':
-                with LOCK:
-                    CACHE.clear()
-                result = refresh_channels(update_list=True)
+                if data.get('list_only') is True:
+                    result = sync_channel_list()
+                else:
+                    with LOCK:
+                        CACHE.clear()
+                    result = refresh_channels(update_list=True)
             elif path == '/api/resolve':
-                result = {'sources': resolve(data['url'], data.get('referer', ''))}
+                result = {'sources': resolve(data['url'], data.get('referer', ''), fresh=data.get('fresh') is True)}
             elif path == '/api/favorite':
                 media = data['media']
                 if not isinstance(media, dict) or not media.get('url'):
@@ -738,7 +883,7 @@ class Handler(BaseHTTPRequestHandler):
                 chosen = subprocess.run(['powershell.exe','-NoProfile','-STA','-Command',picker],capture_output=True,text=True,encoding='utf-8',timeout=180,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)).stdout.strip()
                 result = get_features().dispatch('POST','/api/library',{'path':chosen}) if chosen else {'cancelled':True}
             elif path == '/api/mpv':
-                public_url(data['url'])
+                public_url(data['url'], media=True)
                 if source_kind(data['url']) == 'embed':
                     raise SourceError('Seleziona prima un flusso video risolto, non una pagina web.')
                 candidates = [ROOT / 'bin/mpv.exe', Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs/Veezie.st/resources/bin/mpv.exe']
@@ -817,7 +962,7 @@ class Handler(BaseHTTPRequestHandler):
         headers = {}
         if self.headers.get('Range') and not image:
             headers['Range'] = self.headers['Range']
-        r = request_url(url, args.get('referer', ''), stream=True, extra=headers)
+        r = request_url(url, args.get('referer', ''), stream=True, extra=headers, media=not image)
         ctype = r.headers.get('Content-Type', '').lower()
         is_hls = not image and ('mpegurl' in ctype or urlsplit(r.url).path.endswith('.m3u8'))
         try:

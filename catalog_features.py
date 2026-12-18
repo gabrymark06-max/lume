@@ -61,6 +61,7 @@ class CatalogFeatures:
 
     def primary(self):
         channels = self.c['state']()['channels']
+        channels = [c for c in channels if c.get('in_current_list') is not False] or channels
         ready = [c for c in channels if c.get('status') == 'ready'] or channels
         return next((c for c in ready if 'streaming-community' in c['url']), ready[0] if ready else None)
 
@@ -168,11 +169,11 @@ class CatalogFeatures:
             elif gid=='christmas':
                 item=next((x for x in items if any(t in x['title'].lower() for t in ('natale','christmas'))),None)
             elif gid=='disney':
-                item=next((x for x in items if any('disney' in p.lower() for p in x.get('platforms',[]))),None)
+                item=next((x for x in items if any('disney' in p.lower() for p in (x.get('platforms') or []))),None)
             else:item=next(iter(items),None)
             result.append({'id':gid,'name':name,'image':(item or {}).get('backdrop') or (item or {}).get('poster','')})
         for gid, name in GENRES:
-            item = next((x for x in items if any(gid in self.c['normalize'](g) for g in x.get('genres',[]))), None)
+            item = next((x for x in items if any(gid in self.c['normalize'](g) for g in (x.get('genres') or []))), None)
             result.append({'id':gid,'name':name,'image':(item or {}).get('backdrop') or (item or {}).get('poster','')})
         missing=[r for r in result if not r['image']]
         channel=self.primary()
@@ -243,11 +244,11 @@ class CatalogFeatures:
         items = [x for x in items if (kind=='series') == (x.get('kind') in ('series','tv'))]
         if genre:
             label = self.c['normalize'](dict(GENRES).get(genre,genre))
-            items = [x for x in items if any(label in self.c['normalize'](g) for g in x.get('genres',[]))]
+            items = [x for x in items if any(label in self.c['normalize'](g) for g in (x.get('genres') or []))]
         if platform:
             labels = {'prime':['amazon','prime'], 'disney':['disney'], 'apple':['apple'], 'now':['now','sky'],
                       'paramount':['paramount'],'netflix':['netflix'],'crunchyroll':['crunchyroll']}.get(platform,[platform])
-            items = [x for x in items if any(any(label in n.casefold() for label in labels) for n in x.get('platforms',[]))]
+            items = [x for x in items if any(any(label in n.casefold() for label in labels) for n in (x.get('platforms') or []))]
         if args.get('year'):
             items = [x for x in items if str(x.get('year'))==args['year']]
         order = args.get('sort','popular')
@@ -308,12 +309,12 @@ class CatalogFeatures:
         soup = BeautifulSoup(markup,'html.parser')
         trailer = next((x.get('src') for x in soup.select('iframe[src]') if 'content=trailer' in x['src']), None)
         result['trailer'] = {'url':urljoin(base,trailer),'label':'Trailer','kind':'embed'} if trailer else None
-        similar_titles = {self.c['normalize'](x.get('title','')) for x in item.get('similar',[]) if isinstance(x,dict)}
+        similar_titles = {self.c['normalize'](x.get('title','')) for x in (item.get('similar') or []) if isinstance(x,dict)}
         cards, _ = self.c['parse_cards'](markup,base,channel)
         result['similar'] = [x for x in self.unique(cards) if self.c['normalize'](x['title']) in similar_titles][:18]
         if not result['similar']:
             result['similar'] = [x for x in self.unique(cards) if x['url']!=result['url']][:12]
-        result['seasons'] = sorted({int(re.search(r'S(\d+)',e['label']).group(1)) for e in result.get('episodes',[]) if re.search(r'S(\d+)',e['label'])})
+        result['seasons'] = sorted({int(re.search(r'S(\d+)',e['label']).group(1)) for e in (result.get('episodes') or []) if re.search(r'S(\d+)',e['label'])})
         return result
 
     def calendar(self, date):

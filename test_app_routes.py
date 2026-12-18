@@ -61,6 +61,37 @@ class AppRouteTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_automatic_list_bootstraps_and_retains_last_valid_snapshot(self):
+        self.state['channels'] = []
+        status, first, _ = self.request('GET', '/api/state')
+        self.assertEqual(status, 200)
+        self.assertEqual(first['channels'], [])
+        self.remote.side_effect = None
+        self.remote.return_value = ('https://old.example/', self.state['list_url'], 'text/plain')
+        status, first, _ = self.request('POST', '/api/refresh', {'list_only': True})
+        self.assertEqual(status, 200)
+        self.assertTrue(first['last_list_refresh'])
+        self.assertEqual(first['channels'][0]['url'], 'https://old.example/')
+        self.remote.assert_called_once_with(self.state['list_url'], '')
+
+        self.remote.return_value = ('<html>Lista temporaneamente vuota</html>', self.state['list_url'], 'text/html')
+        status, failed, _ = self.request('POST', '/api/refresh', {'list_only': True})
+        self.assertEqual(status, 200)
+        self.assertTrue(failed['list_error'])
+        self.assertEqual(failed['last_list_refresh'], first['last_list_refresh'])
+        self.assertEqual(failed['channels'], first['channels'])
+
+        self.remote.return_value = ('<a href="https://new.example/">Canale</a><a href="https://alpha.example/">Altro</a>',
+                                    self.state['list_url'], 'text/html')
+        status, recovered, _ = self.request('POST', '/api/refresh', {'list_only': True})
+        self.assertEqual(status, 200)
+        self.assertIsNone(recovered['list_error'])
+        self.assertEqual({channel['url']: channel['in_current_list'] for channel in recovered['channels']},
+                         {'https://old.example/': False, 'https://new.example/': True, 'https://alpha.example/': True})
+        self.assertEqual([channel['url'] for channel in recovered['channels']],
+                         ['https://new.example/', 'https://alpha.example/', 'https://old.example/'])
+        self.assertEqual(app.get_catalog_features().primary()['url'], 'https://new.example/')
+
     def test_settings_post_get_persist_and_invalid_update_is_atomic(self):
         status, result, _ = self.request('GET', '/api/settings')
         self.assertEqual(status, 200)

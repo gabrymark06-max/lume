@@ -21,3 +21,6 @@ dist/
 
 .vercel
 .env*
+
+HANDOFF.*.md
+.vercel_python_packages/

@@ -11,7 +11,8 @@
   let view = 'home', query = '', channel = '', items = [], nextPages = {}, catalogRequest = 0;
   let detail = null, detailRequest = 0, sourceRequest = 0, currentPlayback = null, hls = null;
   let hlsLoader = null, toastTimer = null, progressTimer = null, refreshBusy = false;
-  let startupRefreshAttempted = false;
+  const LIST_RETRY_MS = 5 * 60 * 1000, LIST_REFRESH_MS = 6 * 60 * 60 * 1000;
+  let nextListAttempt = 0;
   let settings = {show_url:false,trailer_autoplay:false,poster_size:'medium',default_player:'integrated',buffer_minutes:1,subtitle_language:'it',autoplay_next:false};
   let homeData = null, heroIndex = 0, heroTimer = null, heroHls = null;
   let discoverKind = 'movie', discoverPage = 1, discoverNext = null, discoverItems = [], discoverFiltersVisible = false;
@@ -22,21 +23,120 @@
   let heroTrailerRequest = 0, subtitlePreferenceApplied = false;
   let calendarView = 'schedule', calendarItems = [], calendarShows = [], calendarTimers = [];
   let galleryIndex = 0;
-  let playerHosts = [];
+  let playbackFullscreen = null, detailFocus = null;
+  let searchKind = '', searchYear = '', searchOrigin = null;
+  let watchingQueue = Promise.resolve(), lastWatchingRead = 0, lastWatchingWrite = 0, watchingError = false;
+  let watchingLocal = Object.create(null);
+  try {
+    const saved = localStorage.getItem('lume-watching-v2');
+    Object.assign(watchingLocal,JSON.parse(saved || localStorage.getItem('lume-watching-v1') || '{}'));
+    if (!saved) for (const profile of Object.values(watchingLocal)) profile.seeded = false;
+  } catch { /* Primo collegamento. */ }
+  const seasonOf = episode => episode.season ?? episode.season_number ?? episode.label?.match(/^S(\d+)\b/i)?.[1];
+
+  function watchingProfile() {
+    const profile = state.profiles?.find(item => item.id === state.active_profile);
+    return (profile?.name || 'Principale').normalize('NFKC').trim().toLocaleLowerCase('it-IT');
+  }
+  function watchingData() {
+    const profile = watchingProfile();
+    return watchingLocal[profile] ||= {pending:{},seeded:false,offset:0};
+  }
+  function storeWatching() {
+    localStorage.setItem('lume-watching-v2',JSON.stringify(watchingLocal));
+  }
+  function queueWatching(progress, deleted = false, watched) {
+    if (!/^https?:\/\//.test(progress.url)) return;
+    const local = watchingData();
+    local.pending[progress.url] = {...progress,deleted,watched:watched ?? Boolean(progress.duration && progress.position / progress.duration >= .95),
+      updated_at:Date.now() + local.offset,change_id:crypto.randomUUID()};
+    storeWatching();
+  }
+  function syncWatching(keepalive = false) {
+    const profile = watchingProfile();
+    const seedState = {progress:state.progress,history:state.history};
+    const task = watchingQueue.then(async () => {
+      if (window.LumeCloud) await window.LumeCloud.ready();
+      const local = watchingLocal[profile] ||= {pending:{},seeded:false,offset:0};
+      const changes = [];
+      if (!local.seeded) {
+        const history = new Map((seedState.history || []).map(row => [(row.media || row).url,row]));
+        const urls = new Set([...Object.keys(seedState.progress || {}),...history.keys()]);
+        for (const url of urls) {
+          const progress = seedState.progress?.[url] || {position:0,duration:0};
+          const row = history.get(url);
+          if (!/^https?:\/\//.test(url)) continue;
+          changes.push({url,...progress,media:row?.media || row || {url},watched:row?.watched === true,
+            updated_at:Math.min(Date.now(),Math.max(0,Number(row?.watched_at || 0)*1000)),change_id:crypto.randomUUID()});
+        }
+      }
+      const pending = Object.values(local.pending);
+      changes.push(...pending);
+      const response = await fetch('/api/watching',{
+        method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',keepalive,
+        body:JSON.stringify({profile,changes:changes.slice(-1000)})
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Sincronizzazione non disponibile.');
+      if (!Array.isArray(result.entries)) throw new Error('Risposta di sincronizzazione non valida.');
+      local.offset = Number(result.server_time) - Date.now();
+      local.seeded = true;
+      for (const sent of pending) if (local.pending[sent.url]?.change_id === sent.change_id) delete local.pending[sent.url];
+      storeWatching();
+      if (profile !== watchingProfile()) return false;
+      const rows = new Map(result.entries.map(row => [row.url,row]));
+      for (const row of Object.values(local.pending)) rows.set(row.url,row);
+      const progress = Object.fromEntries(Object.entries(state.progress || {}).filter(([url]) => !/^https?:\/\//.test(url)));
+      const history = (state.history || []).filter(row => !/^https?:\/\//.test((row.media || row).url));
+      for (const row of rows.values()) {
+        if (row.deleted) continue;
+        progress[row.url] = {position:row.position,duration:row.duration};
+        if (row.media?.title) history.push({media:row.media,watched:row.watched,watched_at:row.updated_at/1000});
+      }
+      history.sort((a,b) => b.watched_at - a.watched_at);
+      const changed = JSON.stringify(state.progress) !== JSON.stringify(progress) || JSON.stringify(state.history) !== JSON.stringify(history);
+      Object.assign(state,{progress,history});
+      window.LumeCloud?.setWatching(progress,history);
+      lastWatchingRead = Date.now();
+      if (changes.length) lastWatchingWrite = Date.now();
+      watchingError = false;
+      return changed;
+    });
+    watchingQueue = task.catch(() => {});
+    return task;
+  }
+  function watchingFailed(error) {
+    if (!watchingError) toast(error.message || 'Sincronizzazione non disponibile. I progressi restano sul dispositivo.',true);
+    watchingError = true;
+  }
 
   async function api(path, data, method) {
     if (window.LumeCloud && (path === '/api/mpv' || path === '/api/library/pick')) throw new Error('Questa funzione richiede la versione PC di Lume.');
-    if (window.LumeCloud) return window.LumeCloud.request(path,data,method);
-    const response = await fetch(path, {
-      method: method || (data === undefined ? 'GET' : 'POST'),
-      headers: data === undefined ? {} : {'Content-Type':'application/json'},
-      body: data === undefined ? undefined : JSON.stringify(data),
-      credentials:'same-origin'
-    });
+    if (path === '/api/history' && data === undefined) await syncWatching().catch(watchingFailed);
     let result;
-    try { result = await response.json(); }
-    catch { throw new Error('Il server locale non ha restituito una risposta valida.'); }
-    if (!response.ok) throw new Error(result.error || `Richiesta non riuscita (${response.status}).`);
+    if (window.LumeCloud) result = await window.LumeCloud.request(path,data,method);
+    else {
+      const response = await fetch(path, {
+        method: method || (data === undefined ? 'GET' : 'POST'),
+        headers: data === undefined ? {} : {'Content-Type':'application/json'},
+        body: data === undefined ? undefined : JSON.stringify(data),
+        credentials:'same-origin'
+      });
+      try { result = await response.json(); }
+      catch { throw new Error('Il server locale non ha restituito una risposta valida.'); }
+      if (!response.ok) throw new Error(result.error || `Richiesta non riuscita (${response.status}).`);
+    }
+    if (path === '/api/history' && data !== undefined) {
+      if (method === 'DELETE') {
+        const urls = data.url ? [data.url] : Object.keys(state.progress);
+        for (const url of urls) queueWatching({url},true);
+      } else {
+        const url = data.media.url;
+        queueWatching({url,...state.progress[url],media:data.media},false,data.watched === true);
+      }
+      await syncWatching().catch(watchingFailed);
+      result = {...result,items:state.history,progress:state.progress};
+    }
     return result;
   }
   function applyState(result) {
@@ -48,24 +148,34 @@
     renderChannelOptions();
     renderChannels();
   }
-  async function reloadState() { applyState(await api('/api/state')); }
-  async function refreshStaleList() {
-    if (startupRefreshAttempted || !state.channels.length || !state.list_url) return;
-    startupRefreshAttempted = true;
-    const value = state.last_refresh;
-    const numeric = Number(value);
-    const refreshedAt = numeric > 0 ? (numeric < 1e12 ? numeric * 1000 : numeric) : Date.parse(value || '');
-    if (Number.isFinite(refreshedAt) && Date.now() - refreshedAt < 6 * 60 * 60 * 1000) return;
+  async function reloadState() {
+    applyState(await api('/api/state'));
+    await syncWatching().catch(watchingFailed);
+  }
+  async function refreshStaleList(reconnected = false) {
+    const now = Date.now();
+    if (refreshBusy || !navigator.onLine || (!reconnected && now < nextListAttempt)) return false;
+    if (!state.list_error && now - Number(state.last_list_refresh || 0) * 1000 < LIST_REFRESH_MS) return false;
+    const before = JSON.stringify(state.channels);
+    nextListAttempt = now + LIST_RETRY_MS;
     refreshBusy = true;
     setBusy($('#refresh-channels'),true,'Aggiorno i canali…');
-    showMessage($('#global-message'),'Aggiorno la lista dei canali prima di caricare i cataloghi…');
     try {
-      applyState(await api('/api/refresh',{}));
-      await reloadState();
-      $('#global-message').hidden = true;
+      const {channels,list_url,last_list_refresh,list_error} = await api('/api/refresh',{list_only:true});
+      applyState({channels,list_url,last_list_refresh,list_error});
+      return !list_error && JSON.stringify(state.channels) !== before;
     } catch (error) {
-      showMessage($('#global-message'),`La lista non si è aggiornata: ${error.message} Uso i canali già salvati.`,true);
-    } finally { refreshBusy = false; setBusy($('#refresh-channels'),false); }
+      state.list_error = error.message;
+      renderChannels();
+      return false;
+    } finally {
+      refreshBusy = false;
+      setBusy($('#refresh-channels'),false);
+    }
+  }
+  async function syncWhileOpen(reconnected = false) {
+    const changed = await refreshStaleList(reconnected);
+    if (changed && view === 'home' && !(window.lumeTVFocus && $('#home-view').contains(document.activeElement))) await loadHome();
   }
   function toast(text, error = false) {
     clearTimeout(toastTimer);
@@ -142,7 +252,7 @@
     if (index < 0) { index = items.length; items.push(media); }
     const rating = ratingValue(media.rating);
     hero.hidden = false;
-    hero.innerHTML = `${media.backdrop || media.poster ? `<img class="hero-image" src="${escapeHTML(imageURL(media.backdrop || media.poster))}" alt="">` : ''}<div class="hero-copy"><h2>${escapeHTML(media.title || '')}</h2><div class="hero-meta">${media.year ? `<span>${escapeHTML(media.year)}</span>` : ''}${rating ? `<span class="rating">★${escapeHTML(rating)}</span>` : ''}</div><p class="hero-description">${escapeHTML(media.description || '')}</p><div class="hero-actions"><button class="button" data-media="${index}">${icon('play')}Riproduci</button><button class="button secondary" data-media="${index}">${icon('info')}Più info</button></div></div><div class="hero-dots" aria-label="Titoli in evidenza">${heroes.map((_,i) => `<button data-hero="${i}" aria-label="Titolo in evidenza ${i+1}" ${i === heroIndex ? 'aria-current="true"' : ''}></button>`).join('')}</div>`;
+    hero.innerHTML = `${media.backdrop || media.poster ? `<img class="hero-image" src="${escapeHTML(imageURL(media.backdrop || media.poster))}" alt="">` : ''}<div class="hero-copy"><h2>${escapeHTML(media.title || '')}</h2><div class="hero-meta">${media.year ? `<span>${escapeHTML(media.year)}</span>` : ''}${rating ? `<span class="rating">★${escapeHTML(rating)}</span>` : ''}</div><p class="hero-description">${escapeHTML(media.description || '')}</p><div class="hero-actions"><button class="button" data-media="${index}" data-start-title>${icon('play')}Riproduci</button><button class="button secondary" data-media="${index}">${icon('info')}Più info</button></div></div><div class="hero-dots" aria-label="Titoli in evidenza">${heroes.map((_,i) => `<button data-hero="${i}" aria-label="Titolo in evidenza ${i+1}" ${i === heroIndex ? 'aria-current="true"' : ''}></button>`).join('')}</div>`;
     insertTitleImage(hero,media);
     hideBrokenImages(hero);
     startHeroTrailer(media);
@@ -161,7 +271,7 @@
       else button.removeAttribute('aria-current');
     });
     window.scrollTo({top:0});
-    if (next === 'home') { query = ''; $('#search-input').value = ''; await loadHome(); return; }
+    if (next === 'home') { await loadHome(); return; }
     if (next === 'discover') { await loadDiscover(); return; }
     if (next === 'favorites' || next === 'history') { selectionMode = false; selected.clear(); await loadCollection(); return; }
     if (next === 'settings') { await loadSettingsView(); return; }
@@ -176,15 +286,19 @@
     $('#load-more').hidden = true;
     $('#refresh-catalog').hidden = next === 'favorites';
     $('#catalog-eyebrow').textContent = next === 'favorites' ? 'LA TUA RACCOLTA' : next === 'search' ? 'CERCA NEI TUOI CANALI' : 'LA TUA VIDEOTECA';
+    $('#catalog-view').classList.toggle('search-idle',next === 'search' && !query);
     $('#catalog-title').textContent = next === 'search' ? (query ? `Risultati per “${query}”` : 'Cerca') : state.channels.find(c => String(c.id) === channel)?.name || 'I miei canali';
     if (next === 'favorites') {
       items = state.favorites.filter(item => !channel || String(item.channel_id) === channel);
       nextPages = {}; renderGrid();
       if (!items.length) emptyState('favorites');
     } else if (next === 'search') {
-      $('#search-input').focus();
+      $('#search-title').textContent = searchKind === 'movie' ? 'Ricerca avanzata film' : searchKind === 'series' ? 'Ricerca avanzata serie TV' : 'Ricerca avanzata';
       if (query) await loadSearch();
-      else { items = []; renderGrid(); emptyState(state.channels.length ? 'search' : 'initial'); }
+      else {
+        items = []; renderGrid();
+        if (!state.channels.length) emptyState('initial');
+      }
     } else {
       query = ''; $('#search-input').value = ''; await loadCatalog();
     }
@@ -230,7 +344,11 @@
     try {
       const result = await api(`/api/search?${new URLSearchParams({q:query,...(channel ? {channel} : {})})}`);
       if (request !== catalogRequest) return;
-      items = result.items || []; nextPages = {};
+      items = (result.items || []).filter(media =>
+        (!searchKind || isSeries(media) === (searchKind === 'series')) &&
+        (!searchYear || String(media.year) === searchYear)
+      );
+      nextPages = {};
       renderErrors(result.errors || (result.error ? [{error:result.error}] : []));
       renderGrid();
       if (!items.length) emptyState('noresults');
@@ -249,8 +367,11 @@
   function renderChannels() {
     if(!$('#channel-tools-nav')) $('#channels-view>.section-heading').insertAdjacentHTML('afterend','<div id="channel-tools-nav" class="library-actions"><button class="button ghost" data-channel-dialog="manual">Aggiungi canale</button><button class="button ghost" data-channel-dialog="list">Lista automatica</button><button class="button ghost" data-nav="library">Download e libreria</button><button class="button ghost" data-nav="calendar">Calendario Serie TV</button></div>');
     $('#list-url').value = state.list_url || LIST_URL;
-    const updated = friendlyDate(state.last_refresh);
-    $('#list-updated').textContent = updated ? `Ultimo aggiornamento: ${updated}` : 'La lista viene letta quando scegli di importarla o aggiornarla.';
+    const updated = friendlyDate(state.last_list_refresh);
+    const date = updated ? `Lista aggiornata il ${updated}.` : 'Primo aggiornamento automatico in attesa.';
+    $('#list-updated').textContent = state.list_error
+      ? `${date} Fonte non disponibile. Lume conserva i canali salvati e riprova automaticamente.`
+      : date;
     $('#channel-count').textContent = `${state.channels.length} ${state.channels.length === 1 ? 'canale' : 'canali'}`;
     $('#channels-list').innerHTML = state.channels.length ? state.channels.map(c => {
       const status = statusInfo(c);
@@ -265,10 +386,10 @@
     showMessage($('#channels-message'),'Leggo la lista e controllo i canali. Alcuni siti possono richiedere qualche secondo.');
     try {
       applyState(await api('/api/refresh',{}));
-      await reloadState();
+      if (state.list_error) throw new Error(`Aggiornamento lista non riuscito. Canali salvati conservati. ${state.list_error}`);
       showMessage($('#channels-message'),'Lista aggiornata. Controlla lo stato di ogni canale qui sotto.');
       toast('Lista e canali aggiornati');
-      if (view === 'home') await loadCatalog();
+      if (view === 'home') await loadHome();
     } catch (error) { showMessage($('#channels-message'),error.message,true); toast(error.message,true); }
     finally { refreshBusy = false; setBusy(button,false); }
   }
@@ -295,7 +416,14 @@
     detail = {...media};
     $('#detail-content').hidden = true; $('#detail-content').innerHTML = '';
     $('#detail-loading').hidden = false;
-    if (!$('#detail-dialog').open) $('#detail-dialog').show();
+    const dialog = $('#detail-dialog');
+    if (!dialog.open) {
+      const opener = document.activeElement;
+      if (window.lumeTVFocus) detailFocus = {opener,view,index:opener.closest('#media-grid') ? opener.dataset.media : undefined};
+      dialog.show();
+    }
+    dialog.scrollTop = 0;
+    dialog.querySelector('[data-close]').focus({preventScroll:true});
     try {
       const result = await api(`/api/detail?${new URLSearchParams({url:media.url,channel:media.channel_id || ''})}`);
       if (request !== detailRequest) return;
@@ -306,6 +434,7 @@
       detail.error = error.message; renderDetail();
     }
     finally { if (request === detailRequest) { $('#detail-loading').hidden = true; $('#detail-content').hidden = false; } }
+    return request === detailRequest && $('#detail-dialog').open;
   }
   function sourceButtons(sources, resolved = false) {
     return sources.map((source,index) => `<div class="host-option"><button class="source-button" ${resolved ? 'data-resolved' : 'data-source'}="${index}">${icon('play')}<span>${escapeHTML(source.label || `Sorgente ${index + 1}`)}</span>${icon('arrow')}</button>${!resolved?integrations.filter(s=>s.connected&&['rd','torbox'].includes(s.id)).map(s=>`<button class="button ghost integration-resolve" data-integration-resolve="${escapeHTML(s.id)}" data-host-index="${index}">Apri con ${escapeHTML(s.name)}</button>`).join(''):''}</div>`).join('');
@@ -315,8 +444,8 @@
     const saved = isFavorite(detail);
     const sources = detail.sources || [], episodes = detail.episodes || [];
     const genres=(detail.genres||[]).map(g=>typeof g==='string'?g:g.name).filter(Boolean),rating=ratingValue(detail.rating);
-    const seasons=[...new Set(episodes.map(e=>e.season || e.season_number).filter(s=>s!==undefined&&s!==null))];
-    $('#detail-content').innerHTML = `<div class="detail-head">${detail.backdrop || detail.poster ? `<img class="detail-background" src="${escapeHTML(imageURL(detail.backdrop || detail.poster))}" alt="">` : ''}<div class="detail-title-area"><h2 id="detail-title">${escapeHTML(detail.title || 'Dettaglio titolo')}</h2><div class="hero-meta">${detail.year ? `<span>${escapeHTML(detail.year)}</span><span class="dot"></span>` : ''}<span>${escapeHTML(genres.join(', ') || mediaKind(detail))}</span>${detail.runtime?`<span> · ${escapeHTML(detail.runtime)}${typeof detail.runtime==='number'?' min':''}</span>`:''}</div>${rating?`<div class="detail-rating"><span class="rating">★${escapeHTML(rating)}</span></div>`:''}</div></div><div class="detail-body"><div class="detail-actions"><button class="button" data-action="detail-play">${icon('play')}${episodes.length?'Episodi':'Riproduci'}</button><button id="favorite-button" class="button ghost ${saved ? 'saved' : ''}" aria-pressed="${saved}">${icon('star')}${saved ? 'Nei preferiti' : 'Aggiungi ai preferiti'}</button><button class="button ghost" data-action="detail-watchlist">Aggiungi a una lista</button><button class="button ghost" data-action="detail-watched">Segna come visto</button>${detail.trailer?.url?'<button class="button ghost" data-action="detail-trailer">Trailer</button>':''}</div><p class="detail-description">${escapeHTML(detail.description || '')}</p>${detail.cast?.length?`<h3>Cast</h3><div class="detail-cast">${detail.cast.map(c=>`<div class="cast-person">${c.image?`<img src="${escapeHTML(imageURL(c.image))}" alt="" loading="lazy">`:'<div class="cast-placeholder"></div>'}<strong>${escapeHTML(c.name)}</strong><small>${escapeHTML(c.role||'')}</small></div>`).join('')}</div>`:''}${detail.error ? `<div class="message error">${escapeHTML(detail.error)}</div>` : ''}<div id="source-feedback" class="message" role="status" hidden></div><div id="resolved-sources"></div>${sources.length ? `<section class="source-section" id="detail-source-section"><h3>Scegli una sorgente</h3><div class="source-list">${sourceButtons(sources)}</div></section>` : ''}${episodes.length ? `<section class="source-section" id="detail-episode-section"><h3>Episodi disponibili</h3>${seasons.length?`<div class="detail-season"><label for="season-filter">Stagione</label><select id="season-filter"><option value="">Tutte le stagioni</option>${seasons.map(s=>`<option value="${escapeHTML(s)}">Stagione ${escapeHTML(s)}</option>`).join('')}</select></div>`:''}<div class="episode-list">${episodes.map((episode,index) => `<button class="episode-button" data-episode="${index}" data-season="${escapeHTML(episode.season||episode.season_number||'')}"><span>${escapeHTML(episode.label || episode.title || `Episodio ${index+1}`)}</span>${icon('arrow')}</button>`).join('')}</div></section>` : ''}${!sources.length && !episodes.length && !detail.error ? '<div class="message" style="margin-top:24px">Il canale non ha restituito una sorgente riproducibile per questo titolo.</div>' : ''}<div class="detail-metadata">${detail.year?`<div>Anno<strong>${escapeHTML(detail.year)}</strong></div>`:''}${genres.length?`<div>Generi<strong>${escapeHTML(genres.join(', '))}</strong></div>`:''}${detail.runtime?`<div>Durata<strong>${escapeHTML(detail.runtime)}${typeof detail.runtime==='number'?' minuti':''}</strong></div>`:''}${detail.channel_name?`<div>Canale<strong>${escapeHTML(detail.channel_name)}</strong></div>`:''}</div>${detail.similar?.length?`<section class="home-section"><h2>Altri titoli simili</h2><div class="media-row">${detail.similar.map((m,i)=>`<button class="media-card" data-similar="${i}" aria-label="Apri ${escapeHTML(m.title)}"><span class="poster-wrap">${m.poster?`<img src="${escapeHTML(imageURL(m.poster))}" alt="" loading="lazy">`:`<span class="poster-fallback">${icon('play')}</span>`}</span><span class="card-title">${escapeHTML(m.title)}</span></button>`).join('')}</div></section>`:''}</div>`;
+    const seasons = [...new Set(episodes.map(seasonOf).filter(s => s != null).map(String))].sort((a,b) => Number(a) - Number(b));
+    $('#detail-content').innerHTML = `<div class="detail-head">${detail.backdrop || detail.poster ? `<img class="detail-background" src="${escapeHTML(imageURL(detail.backdrop || detail.poster))}" alt="">` : ''}<button class="icon-button detail-more" data-action="detail-menu" aria-label="Altre azioni" aria-haspopup="dialog">${icon('more')}</button><div class="detail-title-area"><button id="favorite-button" class="icon-button detail-favorite ${saved ? 'saved' : ''}" aria-pressed="${saved}" aria-label="${saved ? 'Nei preferiti' : 'Aggiungi ai preferiti'}">${icon('star')}</button><h2 id="detail-title">${escapeHTML(detail.title || 'Dettaglio titolo')}</h2><div class="hero-meta">${detail.year ? `<span>${escapeHTML(detail.year)}</span><span class="dot"></span>` : ''}<span>${escapeHTML(genres.join(', ') || mediaKind(detail))}</span>${detail.runtime?`<span> · ${escapeHTML(detail.runtime)}${typeof detail.runtime==='number'?' min':''}</span>`:''}</div><div class="detail-rating">${rating?`<span class="rating">★${escapeHTML(rating)}</span>`:''}${detail.trailer?.url?'<button class="button ghost" data-action="detail-trailer">Trailer</button>':''}</div></div></div><div class="detail-body"><div class="detail-actions"><button class="button" data-action="detail-play">${icon('play')}${episodes.length?'Episodi':'Riproduci'}</button>${sources.length&&!episodes.length?'<button class="button secondary" data-action="detail-hosts">Scegli host</button>':''}</div><p class="detail-description">${escapeHTML(detail.description || '')}</p>${detail.cast?.length?`<h3>Cast</h3><div class="detail-cast">${detail.cast.map(c=>`<div class="cast-person">${c.image?`<img src="${escapeHTML(imageURL(c.image))}" alt="" loading="lazy">`:'<div class="cast-placeholder"></div>'}<strong>${escapeHTML(c.name)}</strong><small>${escapeHTML(c.role||'')}</small></div>`).join('')}</div>`:''}${detail.error ? `<div class="message error">${escapeHTML(detail.error)}</div>` : ''}<div id="source-feedback" class="message" role="status" hidden></div><div id="resolved-sources"></div>${sources.length ? `<section class="source-section" id="detail-source-section"><h3>Scegli una sorgente</h3><div class="source-list">${sourceButtons(sources)}</div></section>` : ''}${episodes.length ? `<section class="source-section" id="detail-episode-section"><h3>Episodi disponibili</h3>${seasons.length?`<div class="detail-season"><label for="season-filter">Stagione</label><select id="season-filter"><option value="">Tutte le stagioni</option>${seasons.map(s=>`<option value="${escapeHTML(s)}">Stagione ${escapeHTML(s)}</option>`).join('')}</select></div>`:''}<div class="episode-list">${episodes.map((episode,index) => `<button class="episode-button" data-episode="${index}" data-season="${escapeHTML(seasonOf(episode) ?? '')}"><span>${escapeHTML(episode.label || episode.title || `Episodio ${index+1}`)}</span>${icon('arrow')}</button>`).join('')}</div></section>` : ''}${!sources.length && !episodes.length && !detail.error ? '<div class="message" style="margin-top:24px">Il canale non ha restituito una sorgente riproducibile per questo titolo.</div>' : ''}<div class="detail-metadata">${detail.year?`<div>Anno<strong>${escapeHTML(detail.year)}</strong></div>`:''}${genres.length?`<div>Generi<strong>${escapeHTML(genres.join(', '))}</strong></div>`:''}${detail.runtime?`<div>Durata<strong>${escapeHTML(detail.runtime)}${typeof detail.runtime==='number'?' minuti':''}</strong></div>`:''}${detail.channel_name?`<div>Canale<strong>${escapeHTML(detail.channel_name)}</strong></div>`:''}</div>${detail.similar?.length?`<section class="home-section"><h2>Altri titoli simili</h2><div class="media-row">${detail.similar.map((m,i)=>`<button class="media-card" data-similar="${i}" aria-label="Apri ${escapeHTML(m.title)}"><span class="poster-wrap">${m.poster?`<img src="${escapeHTML(imageURL(m.poster))}" alt="" loading="lazy">`:`<span class="poster-fallback">${icon('play')}</span>`}</span><span class="card-title">${escapeHTML(m.title)}</span></button>`).join('')}</div></section>`:''}</div>`;
     insertTitleImage($('#detail-content'),detail);
     const valueText=value=>Array.isArray(value)?value.map(v=>typeof v==='object'?v.name||v.title||'':v).filter(Boolean).join(', '):typeof value==='object'?value?.name||value?.title||'':String(value??'');
     if(detail.tagline){const tagline=document.createElement('p');tagline.className='detail-tagline';tagline.textContent=detail.tagline;$('#detail-content .detail-title-area h2').after(tagline);}
@@ -341,64 +470,129 @@
       }
       button.classList.toggle('saved',enabled);
       button.setAttribute('aria-pressed',String(enabled));
-      button.innerHTML = `${icon('star')}${enabled ? 'Nei preferiti' : 'Aggiungi ai preferiti'}`;
+      button.setAttribute('aria-label',enabled ? 'Nei preferiti' : 'Aggiungi ai preferiti');
       if (view === 'favorites') { await loadCollection(); }
       renderGrid();
       toast(enabled ? 'Titolo aggiunto ai preferiti' : 'Titolo rimosso dai preferiti');
     } catch (error) { toast(error.message,true); }
     finally { button.disabled = false; }
   }
-  async function resolveSource(source, episode = false) {
-    if (!source?.url || !detail) return;
-    const request = ++sourceRequest;
-    const feedback = $('#source-feedback');
-    feedback.className = 'message'; feedback.hidden = false;
-    feedback.innerHTML = '<span class="source-status"><span class="spinner"></span>Controllo la sorgente video…</span>';
-    $('#resolved-sources').innerHTML = '';
-    const referer = source.referer || detail.url;
-    let media = {...detail};
-    const episodeIsPage = episode && source.kind === 'page';
-    if (episode) media = {...detail,url:source.url,series_url:detail.url,episode:{...source},title:`${detail.title} · ${source.label || source.title || 'Episodio'}`};
-    try {
-      let result;
-      if (episodeIsPage) {
-        const episodeDetail = await api(`/api/detail?${new URLSearchParams({url:source.url,channel:detail.channel_id || ''})}`);
-        if (request !== sourceRequest) return;
-        const candidates = episodeDetail.sources || [];
-        if (candidates.length > 1) {
-          detail.episodeSources = candidates; detail.episodeMedia = media;
-          $('#resolved-sources').innerHTML = `<section class="source-section"><h3>${escapeHTML(source.label || source.title || 'Sorgenti episodio')}</h3><div class="source-list">${candidates.map((s,index) => `<button class="source-button" data-episode-source="${index}">${icon('play')}<span>${escapeHTML(s.label || `Sorgente ${index + 1}`)}</span>${icon('arrow')}</button>`).join('')}</div></section>`;
-          feedback.hidden = true; return;
-        }
-        result = await api('/api/resolve',{url:candidates[0]?.url || source.url,referer:source.url});
-      } else result = await api('/api/resolve',{url:source.url,referer});
-      if (request !== sourceRequest) return;
-      const sources = result.sources || [];
-      if (!sources.length) throw new Error(result.error || 'La sorgente non ha restituito un video diretto riproducibile. Prova un altro host.');
-      detail.resolvedSources = sources;
-      detail.resolvedMedia = media;
-      detail.resolvedReferer = episodeIsPage ? source.url : referer;
-      feedback.hidden = true;
-      if (sources.length === 1) playResolved(sources[0],media,detail.resolvedReferer);
-      else $('#resolved-sources').innerHTML = `<section class="source-section"><h3>Sorgenti riproducibili</h3><div class="source-list">${sourceButtons(sources,true)}</div></section>`;
-    } catch (error) {
-      if (request !== sourceRequest) return;
-      showMessage(feedback,error.message,true);
+  function enterPlayerFullscreen() {
+    if (window.lumeTVFocus || document.fullscreenElement || playbackFullscreen || !document.documentElement.requestFullscreen ||
+        navigator.userActivation?.isActive === false) return;
+    const attempt = document.documentElement.requestFullscreen().then(() => true, () => false);
+    playbackFullscreen = attempt;
+    attempt.then(entered => {
+      if (!entered && playbackFullscreen === attempt) playbackFullscreen = null;
+    });
+  }
+  async function exitPlayerFullscreen() {
+    const pending = playbackFullscreen;
+    playbackFullscreen = null;
+    if (pending && await pending && !playbackFullscreen && document.fullscreenElement === document.documentElement) {
+      await document.exitFullscreen().catch(() => {});
     }
   }
-  async function resolveEpisodeSource(source) {
-    const media = detail.episodeMedia;
+  document.addEventListener('fullscreenchange',() => {
+    if (!document.fullscreenElement) playbackFullscreen = null;
+    const label = document.fullscreenElement ? 'Esci da schermo intero' : 'Schermo intero';
+    $('#fullscreen-button').setAttribute('aria-label',label);
+    $('#fullscreen-button').title = label;
+    $('#fullscreen-button use').setAttribute('href',document.fullscreenElement ? '#i-exit-fullscreen' : '#i-fullscreen');
+  });
+  async function resolveSource(source, episode = false, automatic = false) {
+    if (!source?.url || !detail) return;
+    enterPlayerFullscreen();
     const request = ++sourceRequest;
-    showMessage($('#source-feedback'),'Controllo la sorgente dell’episodio…');
+    if (!currentPlayback) await syncWatching().catch(watchingFailed);
+    if (request !== sourceRequest) return;
+    const feedback = $('#player-dialog').open ? $('#player-message') : $('#source-feedback');
+    showMessage(feedback,'Controllo le sorgenti video…');
+    $('#resolved-sources').innerHTML = '';
+    const series = detail;
+    const media = episode
+      ? {...series,url:source.url,series_url:series.url,episode:source,title:`${series.title} · ${source.label || source.title || 'Episodio'}`}
+      : series;
+    let hosts = episode ? [source] : series.sources || [source];
     try {
-      const result = await api('/api/resolve',{url:source.url,referer:media.url});
-      if (request !== sourceRequest) return;
-      if (!result.sources?.length) throw new Error(result.error || 'Nessun video disponibile da questa sorgente.');
-      detail.resolvedSources = result.sources; detail.resolvedMedia = media; detail.resolvedReferer = media.url;
-      $('#source-feedback').hidden = true;
-      if (result.sources.length === 1) playResolved(result.sources[0],media,media.url);
-      else $('#resolved-sources').innerHTML = `<section class="source-section"><h3>Sorgenti riproducibili</h3><div class="source-list">${sourceButtons(result.sources,true)}</div></section>`;
-    } catch (error) { if (request === sourceRequest) showMessage($('#source-feedback'),error.message,true); }
+      if (episode && source.kind === 'page') {
+        const result = await api(`/api/detail?${new URLSearchParams({url:source.url,channel:series.channel_id || ''})}`);
+        if (request !== sourceRequest) return;
+        if (result.sources?.length) hosts = result.sources;
+      }
+      const candidates = automatic || episode ? hosts : [source,...hosts.filter(host => host.url !== source.url)];
+      await playFromHosts(candidates,hosts,media,episode && source.kind === 'page' ? source.url : series.url,request);
+    } catch (error) {
+      if (request === sourceRequest) {
+        if (!$('#player-dialog').open) exitPlayerFullscreen();
+        showMessage(feedback,error.message,true);
+      }
+    }
+  }
+  function parseStreamSignature(rawUrl) {
+    if (!rawUrl) return null;
+    const text = String(rawUrl);
+    const tMatch = text.match(/[?&]t=([^&#]+)/);
+    const eMatch = text.match(/[?&]e=(\d+)/);
+    if (!tMatch || !eMatch) return null;
+    const expireNum = Number(eMatch[1]);
+    if (!Number.isFinite(expireNum) || expireNum <= 0) return null;
+    const bMatch = text.match(/[?&]b=([^&#]*)/);
+    return {
+      token: decodeURIComponent(tMatch[1]),
+      expireRaw: eMatch[1],
+      expireMs: expireNum < 1e11 ? expireNum * 1000 : expireNum,
+      bParam: bMatch ? decodeURIComponent(bMatch[1]) : null,
+      hlsBase: text.includes('/hls/') ? text.split('/hls/')[0] : null
+    };
+  }
+  function signMediaProxyUrl(proxyUrl, active) {
+    if (!active?.token || !active?.expireRaw || !String(proxyUrl).includes('/api/media?')) return proxyUrl;
+    try {
+      const parsed = new URL(proxyUrl, location.origin);
+      let target = parsed.searchParams.get('url');
+      if (!target || !/[?&]t=/.test(target) || !/[?&]e=/.test(target)) return proxyUrl;
+      target = target
+        .replace(/([?&])t=[^&#]*/, `$1t=${encodeURIComponent(active.token)}`)
+        .replace(/([?&])e=[^&#]*/, `$1e=${encodeURIComponent(active.expireRaw)}`);
+      if (active.bParam !== null && active.bParam !== undefined && /[?&]b=/.test(target)) {
+        target = target.replace(/([?&])b=[^&#]*/, `$1b=${encodeURIComponent(active.bParam)}`);
+      }
+      if (active.hlsBase && target.includes('/hls/')) {
+        target = active.hlsBase + '/hls/' + target.split('/hls/')[1];
+      }
+      parsed.searchParams.set('url', target);
+      return parsed.pathname + parsed.search;
+    } catch {
+      return proxyUrl;
+    }
+  }
+  async function playFromHosts(candidates, hosts, media, referer, request, recovery = {}) {
+    let failure;
+    for (const host of candidates) {
+      if (recovery.attempted?.has(host.url)) continue;
+      recovery.attempted?.add(host.url);
+      const ref = host.referer || referer;
+      const useFresh = Boolean(recovery.freshAll || (recovery.retryingHost && host.url === recovery.retryingHost));
+      try {
+        const result = host.direct ? {sources:[host]} : await api('/api/resolve',{url:host.url,referer:ref,...(useFresh ? {fresh:true} : {})});
+        if (request !== sourceRequest) return;
+        if (!result.sources?.length) throw new Error(result.error || 'La sorgente non ha restituito un video riproducibile.');
+        const alternatives = hosts.flatMap(item => item === host && result.sources.length > 1
+          ? result.sources.map(source => ({...source,direct:true,referer:ref}))
+          : [item]);
+        await playResolved(result.sources[0],media,ref,{...recovery,hosts:alternatives,referer,request,selectedHost:host.url,host:host.direct ? null : host});
+        if (request === sourceRequest) $('#source-feedback').hidden = true;
+        return;
+      } catch (error) {
+        if (request !== sourceRequest) return;
+        failure = error;
+      }
+    }
+    if (!recovery.attempted && !recovery.freshAll && request === sourceRequest) {
+      return playFromHosts(candidates,hosts,media,referer,request,{...recovery,freshAll:true});
+    }
+    throw failure || new Error('Nessuna sorgente disponibile per questo titolo.');
   }
   function ensureHLS() {
     if (window.Hls) return Promise.resolve(window.Hls);
@@ -412,15 +606,160 @@
     });
     return hlsLoader;
   }
-  async function playResolved(source, media, referer) {
+  function recoverHlsPlayback(Hls, engine, active, video, options) {
+    const message = $('#player-message');
+    const reconnecting = 'Riconnessione al video…';
+    const unavailable = 'La sorgente HLS continua a non rispondere. Scegli un’altra sorgente o riapri il video.';
+    const decodeFailed = active.hosts.length
+      ? 'Il video non riparte su questa sorgente. Apri Sorgenti per sceglierne un’altra.'
+      : 'Il video non riparte su questa sorgente. Chiudi il player e riprova.';
+    const request = sourceRequest;
+    const valid = () => currentPlayback === active && hls === engine &&
+      sourceRequest === request && $('#player-dialog').open && !video.ended;
+    let timer, restarted = false, retryUntil = 0, lastBufferedEnd = 0, rebuilding = false;
+
+    function bufferedEnd() {
+      for (let i = 0; i < video.buffered.length; i++) {
+        if (video.buffered.start(i) <= video.currentTime && video.buffered.end(i) >= video.currentTime) {
+          return video.buffered.end(i);
+        }
+      }
+      return video.currentTime;
+    }
+
+    function reset() {
+      clearTimeout(timer);
+      timer = null;
+      active.hlsNetworkFailure = false;
+      restarted = false;
+    }
+
+    function resumeFrom(source, position, recovery) {
+      rebuilding = true;
+      return playResolved(source,active.media,active.referer,{
+        ...options,request,resume:position,...recovery,
+        paused:video.paused && !video.error && video.readyState >= HTMLMediaElement.HAVE_METADATA
+      });
+    }
+
+    function reportFailure(text) {
+      reset();
+      active.failover(text);
+    }
+
+    function recoverDecode() {
+      if (!valid() || rebuilding) return;
+      const position = video.error ? active.position ?? options.resume ?? 0 : video.currentTime;
+      reset();
+      if (options.decodeRetryAt !== undefined && Math.abs(position - options.decodeRetryAt) < 8) {
+        reportFailure(decodeFailed);
+        return;
+      }
+      showMessage(message,'Ripristino la riproduzione…');
+      video.removeAttribute('data-frame-ready');
+      resumeFrom(active.source,position,{
+        decodeRetryAt:position,maxLevel:Math.max(0,engine.currentLevel - 1)
+      }).catch(() => {
+        if (valid()) reportFailure(decodeFailed);
+      });
+    }
+
+    async function retry() {
+      timer = null;
+      if (!valid()) { reset(); return; }
+      if (!restarted) {
+        restarted = true;
+        retryUntil = Date.now() + 8000;
+        if (active.token && active.refreshToken) {
+          await active.refreshToken(true);
+          if (!valid()) { reset(); return; }
+        }
+        engine.startLoad();
+      }
+      if (bufferedEnd() - video.currentTime > 0.35 &&
+          (video.paused || video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA)) {
+        timer = setTimeout(retry,500);
+        return;
+      }
+      if (message.hidden || message.textContent !== reconnecting) showMessage(message,reconnecting);
+      if (Date.now() < retryUntil) {
+        timer = setTimeout(retry,500);
+        return;
+      }
+      try {
+        if (options.recovered && video.currentTime < (options.resume ?? 0) + 8) {
+          throw new Error(unavailable);
+        }
+        const host = options.host;
+        let source = active.source;
+        if (host) {
+          const result = await api('/api/resolve',{url:host.url,referer:host.referer || active.hostReferer || options.referer,fresh:true});
+          if (!result.sources?.length) throw new Error(unavailable);
+          source = result.sources[0];
+        }
+        if (!valid() || !active.hlsNetworkFailure || rebuilding) return;
+        await resumeFrom(source,video.currentTime,{recovered:true});
+      } catch {
+        if (valid() && active.hlsNetworkFailure) reportFailure(unavailable);
+      }
+    }
+
+    engine.on(Hls.Events.FRAG_BUFFERED,(_event,{frag}) => {
+      if (!active.hlsNetworkFailure || frag.type !== 'main' || frag.end <= lastBufferedEnd + 0.1) return;
+      reset();
+      if ([reconnecting,unavailable].includes(message.textContent)) message.hidden = true;
+    });
+    engine.on(Hls.Events.ERROR,(_event,data) => {
+      if (!valid() || rebuilding) return;
+      if (!data.fatal) {
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && active.token && active.refreshToken) {
+          active.refreshToken(true);
+        }
+        return;
+      }
+      if (data.type !== Hls.ErrorTypes.NETWORK_ERROR) {
+        const errors = Hls.ErrorTypes;
+        if (data.type === errors.MEDIA_ERROR || data.type === errors.MUX_ERROR ||
+            (data.type === errors.OTHER_ERROR && (active.position > 0 || options.recovered))) recoverDecode();
+        else reportFailure('Il player non riesce ad aprire questo flusso HLS.');
+        return;
+      }
+      if (active.hlsNetworkFailure) {
+        if (restarted) retryUntil = 0;
+        return;
+      }
+      active.hlsNetworkFailure = true;
+      lastBufferedEnd = bufferedEnd();
+      timer = setTimeout(retry,1000);
+    });
+    active.stopRecovery = reset;
+    active.recoverDecode = recoverDecode;
+  }
+
+  async function playResolved(source, media, referer, options = {}) {
     stopHeroTrailer();
+    if (media.kind !== 'trailer') enterPlayerFullscreen();
     await saveProgress();
+    if (options.request !== undefined && options.request !== sourceRequest) return;
     destroyVideo();
-    currentPlayback = {source,media:mediaPayload(media),referer:source.headers?.Referer || source.headers?.referer || referer || media.url};
+    currentPlayback = {source,media:mediaPayload(media),hosts:options.hosts || [],hostReferer:options.referer || referer,referer:source.headers?.Referer || source.headers?.referer || referer || media.url};
     const active = currentPlayback;
+    const initialSig = parseStreamSignature(source.url);
+    if (initialSig) Object.assign(active, initialSig);
+    else if (options.token && options.expireRaw) {
+      Object.assign(active, {token:options.token,expireRaw:options.expireRaw,expireMs:options.expireMs,bParam:options.bParam,hlsBase:options.hlsBase});
+    }
+    $('#video-frame').classList.remove('media-failed');
     subtitlePreferenceApplied = false;
     $('#player-title').textContent = media.title || 'Riproduzione';
-    $('#player-source').textContent = source.label || 'PLAYER INTEGRATO';
+    $('#player-source').textContent = source.label || 'Player integrato';
+    $('#player-caption').textContent = media.title || '';
+    const poster = $('#player-poster');
+    poster.hidden = !media.poster;
+    if (media.poster) {
+      poster.onerror = () => { poster.hidden = true; };
+      poster.src = imageURL(media.poster);
+    } else poster.removeAttribute('src');
     showMessage($('#player-message'),'Caricamento del video…');
     if (!$('#player-dialog').open) $('#player-dialog').showModal();
     $('#video').focus({preventScroll:true});
@@ -430,55 +769,199 @@
     $('#download-source').hidden = local || media.kind === 'trailer';
     $('#player-mark-watched').hidden = media.kind === 'trailer';
     $('#next-episode').hidden = !nextEpisode();
-    if(!$('#player-hosts'))$('#mpv-button').insertAdjacentHTML('afterend','<button id="player-hosts" class="button ghost">Sorgenti</button>');
-    $('#player-hosts').hidden=local;
+    $('#player-hosts').hidden = !active.hosts.length;
     if(!$('#player-trakt'))$('#player-mark-watched').insertAdjacentHTML('afterend','<button id="player-trakt" class="button ghost">Sincronizza su Trakt</button>');
     $('#player-trakt').hidden=!integrations.some(s=>s.id==='trakt'&&s.connected)||!/^tt\d+/.test(media.imdb||media.imdb_id||'')||(isSeries(media)&&media.kind!=='episode');
     resetTrackControls();
     const isHLS = source.kind === 'hls' || /\.m3u8(?:[?#]|$)/i.test(source.url);
+    const request = sourceRequest;
+    const attempted = options.attempted || new Set();
+    attempted.add(options.selectedHost || source.url);
+    let switching = false, lastTime = options.resume || 0, lastAdvance = Date.now();
+    const healthySince = options.resume || 0;
+    let tokenTimer = null, tokenPromise = null, autoRetryTimer = null;
+    const valid = () => currentPlayback === active && sourceRequest === request && $('#player-dialog').open;
+    function scheduleTokenRefresh(overrideMs) {
+      clearTimeout(tokenTimer);
+      tokenTimer = null;
+      if (!valid() || !active.expireMs) return;
+      const delay = overrideMs !== undefined ? overrideMs : Math.max(10000, active.expireMs - Date.now() - 45000);
+      tokenTimer = setTimeout(() => {
+        if (valid()) active.refreshToken(true);
+      }, delay);
+    }
+    active.refreshToken = (force = false) => {
+      if (!valid()) return Promise.resolve(false);
+      if (tokenPromise) return tokenPromise;
+      if (!force && active.expireMs && Date.now() < active.expireMs - 30000) return Promise.resolve(true);
+      const host = options.host || active.hosts.find(h => h.url === options.selectedHost) || active.hosts[0];
+      if (!host?.url || host.direct) return Promise.resolve(false);
+      tokenPromise = api('/api/resolve',{
+        url:host.url,
+        referer:host.referer || active.hostReferer || options.referer || referer,
+        fresh:true
+      }).then(result => {
+        if (!valid() || !result?.sources?.length) return false;
+        const freshSource = result.sources[0];
+        active.source = freshSource;
+        const sig = parseStreamSignature(freshSource.url);
+        if (sig) Object.assign(active, sig);
+        scheduleTokenRefresh();
+        return true;
+      }).catch(() => {
+        if (valid() && active.expireMs) scheduleTokenRefresh(15000);
+        return false;
+      }).finally(() => {
+        tokenPromise = null;
+      });
+      return tokenPromise;
+    };
+    if (active.expireMs) scheduleTokenRefresh();
+    active.failover = async () => {
+      if (!valid() || switching) return;
+      switching = true;
+      active.stopRecovery?.();
+      const resume = video.error ? active.position ?? options.resume ?? 0 : video.currentTime || options.resume || 0;
+      const recovery = {request,resume,attempted,rate:video.playbackRate,retryingHost:active.healthy ? (options.selectedHost || source.url) : '',
+        paused:video.paused && !video.error && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA};
+      video.removeAttribute('data-frame-ready');
+
+      showMessage($('#player-message'),'Cambio automaticamente la riproduzione…');
+      try {
+        if (isHLS && !options.native && !active.token && hls && video.canPlayType('application/vnd.apple.mpegurl')) {
+          await playResolved(source,media,referer,{...options,...recovery,native:true});
+        } else {
+          const orderedHosts = [
+            ...active.hosts.filter(h => h.url !== options.selectedHost),
+            ...active.hosts.filter(h => h.url === options.selectedHost)
+          ];
+          await playFromHosts(orderedHosts,active.hosts,active.media,active.hostReferer,request,{...recovery,native:false});
+        }
+      } catch {
+        if (!valid()) return;
+        video.removeAttribute('data-frame-ready');
+        $('#video-frame').classList.add('media-failed');
+        $('#video-frame').dispatchEvent(new Event('lume-player-error'));
+        showMessage($('#player-message'),'Nessuna delle sorgenti disponibili riesce a proseguire il video. Il punto del film è stato conservato.',true);
+        if (active.hosts.length) {
+          autoRetryTimer = setTimeout(() => {
+            if (!valid()) return;
+            attempted.clear();
+            switching = false;
+            playFromHosts(active.hosts,active.hosts,active.media,active.hostReferer,request,{
+              request,resume,attempted,rate:video.playbackRate,native:false,freshAll:true,paused:false
+            }).catch(() => {});
+          }, 4000);
+        }
+      }
+    };
     const progress = state.progress[media.url];
     let restored = false;
     const onMetadata = () => {
       if (currentPlayback !== active || restored) return;
       restored = true;
-      if (progress?.position > 5 && Number.isFinite(video.duration) && progress.position < video.duration - 10) video.currentTime = progress.position;
-      showMessage($('#player-message'),'Video pronto. Puoi scegliere audio e sottotitoli disponibili dai controlli del player.');
+      video.playbackRate = options.rate || 1;
+      if (Number.isFinite(video.duration)) {
+        if (options.resume > 0) video.currentTime = Math.min(options.resume,Math.max(0,video.duration - 0.1));
+        else if (progress?.position > 5 && progress.position < video.duration - 10) video.currentTime = progress.position;
+      }
+      $('#player-message').hidden = true;
       updatePlayerControls();updateTrackControls();
-      if (settings.default_player !== 'mpv' || local) video.play().catch(() => { if (currentPlayback === active) showMessage($('#player-message'),'Video pronto. Premi Play per iniziare.'); });
+      if (!options.paused && (settings.default_player !== 'mpv' || local)) video.play().catch(() => { if (currentPlayback === active) showMessage($('#player-message'),'Video pronto. Premi Play per iniziare.'); });
     };
     video.onloadedmetadata = onMetadata;
-    video.onerror = () => { if (currentPlayback === active) showMessage($('#player-message'),'Il browser non riesce a riprodurre questa sorgente o il formato non è supportato. Prova MPV oppure un altro host.',true); };
+    video.onloadeddata = video.onplaying = () => {
+      if (currentPlayback === active && !$('#video-frame').classList.contains('media-failed')) video.setAttribute('data-frame-ready','');
+    };
+    video.onerror = () => {
+      if (currentPlayback !== active) return;
+      if (active.recoverDecode && video.error?.code === MediaError.MEDIA_ERR_DECODE) active.recoverDecode();
+      else if (!active.hlsNetworkFailure) active.failover();
+    };
     try {
-      if (isHLS && !video.canPlayType('application/vnd.apple.mpegurl')) {
-        const Hls = await ensureHLS();
+      if (isHLS) {
+        const Hls = await ensureHLS().catch(() => null);
         if (currentPlayback !== active) return;
-        if (!Hls.isSupported()) throw new Error('HLS non è supportato da questo browser. Puoi aprire la sorgente con MPV.');
-        hls = new Hls({maxBufferLength:Math.max(30,Number(settings.buffer_minutes||1)*60),backBufferLength:30});
-        for (const event of [Hls.Events.MANIFEST_PARSED,Hls.Events.AUDIO_TRACKS_UPDATED,Hls.Events.SUBTITLE_TRACKS_UPDATED]) if (event) hls.on(event,updateTrackControls);
-        hls.on(Hls.Events.ERROR,(_event,data) => {
-          if (data.fatal && currentPlayback === active) showMessage($('#player-message'),'La sorgente HLS ha interrotto la riproduzione. Prova un altro host oppure MPV.',true);
-        });
-        hls.loadSource(url); hls.attachMedia(video);
+        if (options.native || !Hls?.isSupported()) {
+          options.native = true;
+          if (!video.canPlayType('application/vnd.apple.mpegurl')) throw new Error('Questo browser non supporta la riproduzione HLS.');
+          video.src = url;
+        } else {
+          hls = new Hls({
+            maxBufferLength:Math.max(30,Number(settings.buffer_minutes||1)*60),
+            backBufferLength:30,startPosition:options.resume ?? -1,startLevel:options.maxLevel === undefined ? -1 : 0,
+            xhrSetup:(xhr,reqUrl,context) => {
+              if (!active.token || !String(reqUrl).includes('/api/media?')) return;
+              const applySignature = () => {
+                const signed = signMediaProxyUrl(reqUrl,active);
+                if (signed !== reqUrl) {
+                  if (context) context.url = signed;
+                  xhr.open('GET',signed,true);
+                }
+              };
+              if (active.expireMs && Date.now() >= active.expireMs - 25000) {
+                return active.refreshToken(true).then(applySignature,applySignature);
+              }
+              applySignature();
+            }
+          });
+          for (const event of [Hls.Events.MANIFEST_PARSED,Hls.Events.AUDIO_TRACKS_UPDATED,Hls.Events.SUBTITLE_TRACKS_UPDATED]) if (event) hls.on(event,updateTrackControls);
+          recoverHlsPlayback(Hls,hls,active,video,options);
+          hls.loadSource(url);
+          if (options.maxLevel !== undefined) hls.autoLevelCapping = options.maxLevel;
+          hls.attachMedia(video);
+        }
       } else video.src = url;
-    } catch (error) { if (currentPlayback === active) showMessage($('#player-message'),error.message,true); }
-    progressTimer = setInterval(() => { saveProgress().catch(() => {}); },5000);
+    } catch { if (valid()) { active.failover(); return; } }
+    if (!valid() || switching) return;
+    const stopHlsRecovery = active.stopRecovery;
+    const markHealthyProgress = () => {
+      if (video.currentTime >= healthySince + 8) {
+        options.recovered = false;
+        options.decodeRetryAt = undefined;
+        options.native = false;
+        attempted.clear();
+        active.healthy = true;
+      }
+    };
+    const watchdog = setInterval(() => {
+      if (!valid() || switching || video.ended) return;
+      if (document.hidden || video.seeking || (video.paused && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.error)) {
+        lastAdvance = Date.now();
+      } else if (video.currentTime > lastTime + 0.1) {
+        lastTime = video.currentTime;
+        lastAdvance = Date.now();
+        $('#player-message').hidden = true;
+        markHealthyProgress();
+      } else if (video.currentTime < lastTime - 0.1) {
+        lastTime = video.currentTime;
+        lastAdvance = Date.now();
+      } else if (Date.now() - lastAdvance > 25000) active.failover();
+    },1000);
+    active.stopRecovery = () => { clearInterval(watchdog); clearTimeout(tokenTimer); clearTimeout(autoRetryTimer); stopHlsRecovery?.(); };
+    // Online ogni salvataggio è una chiamata Vercel con tutto lo stato; pausa, chiusura e scheda nascosta salvano subito.
+    progressTimer = setInterval(() => { saveProgress().catch(() => {}); },window.LumeCloud ? 30000 : 5000);
     if (settings.default_player === 'mpv' && !local && media.kind !== 'trailer') await launchMPV();
   }
-  async function saveProgress() {
+  async function saveProgress(force = false) {
     if (!currentPlayback) return;
     if (currentPlayback.media.kind === 'trailer') return;
     const video = $('#video'), url = currentPlayback.media.url;
     if (!url || !Number.isFinite(video.currentTime) || video.currentTime < 1 || !Number.isFinite(video.duration) || video.duration < 1) return;
     const progress = {url,position:video.currentTime,duration:video.duration,media:currentPlayback.media,...(currentPlayback.media.episode ? {episode:currentPlayback.media.episode} : {})};
     state.progress[url] = {position:progress.position,duration:progress.duration};
+    try { queueWatching(progress); } catch (error) { watchingFailed(error); }
     try { await api('/api/progress',progress); }
     catch { /* L'avanzamento resta in memoria e sarà ritentato al prossimo intervallo. */ }
+    if (force || Date.now() - lastWatchingWrite > 120000) await syncWatching().catch(watchingFailed);
   }
   function destroyVideo() {
+    currentPlayback?.stopRecovery?.();
     clearInterval(progressTimer); progressTimer = null;
     if (hls) { hls.destroy(); hls = null; }
     const video = $('#video');
-    video.onloadedmetadata = null; video.onerror = null;
+    video.onloadedmetadata = video.onloadeddata = video.onplaying = video.onerror = null;
+    video.removeAttribute('data-frame-ready');
     video.pause(); video.removeAttribute('src'); video.load();
   }
   async function launchMPV() {
@@ -512,6 +995,8 @@
     stopHeroTrailer();
     const request = heroTrailerRequest;
     if (!settings.trailer_autoplay || !media.trailer?.url) return;
+    // Nel browser online il trailer in loop passa tutto dal proxy Vercel (circa 6 MB al minuto): solo su clic.
+    if (window.LumeCloud && !window.LumeNative) return;
     const hero = $('#hero');let trailer;
     try {
       let source=media.trailer;
@@ -531,8 +1016,22 @@
     } catch { if(trailer)trailer.remove(); }
   }
   function stopHeroTrailer(){heroTrailerRequest++;if(heroHls){heroHls.destroy();heroHls=null;}const video=$('#hero video');if(video){video.pause();video.removeAttribute('src');video.load();video.remove();}$('#hero .trailer-mute')?.remove();}
+  function homeRow(classes, contents) {
+    return `<div class="home-shelf"><div class="${classes}">${contents}</div><button class="icon-button shelf-arrow previous" data-shelf-step="-1" aria-label="Scorri indietro">${icon('back')}</button><button class="icon-button shelf-arrow next" data-shelf-step="1" aria-label="Scorri avanti">${icon('arrow')}</button></div>`;
+  }
+  function updateShelf(row) {
+    const shelf = row.parentElement;
+    shelf.classList.toggle('can-scroll-back',row.scrollLeft > 2);
+    shelf.classList.toggle('can-scroll-next',row.scrollLeft + row.clientWidth < row.scrollWidth - 2);
+  }
+  const shelfObserver = new ResizeObserver(entries => {
+    for (const {target} of entries) updateShelf(target);
+  });
   async function loadHome() {
     const request = ++catalogRequest;
+    if (Date.now() - lastWatchingRead > 5000) await syncWatching().catch(watchingFailed);
+    shelfObserver.disconnect();
+    $('#hero').hidden = true;
     $('#home-content').innerHTML = loadingMarkup('Carico la tua videoteca…');
     try {
       const data = await api('/api/home'); if (request !== catalogRequest || view !== 'home') return;
@@ -540,16 +1039,24 @@
       let markup = '';
       if (settings.show_url) markup += '<form id="home-url-form" class="home-url-form"><label class="sr-only" for="home-video-url">URL del video</label><input id="home-video-url" type="url" required placeholder="Incolla un indirizzo video"><button class="button" type="submit">Riproduci da URL</button></form>';
       const platforms = data.platforms || [];
-      if (platforms.length) markup += `<section class="home-section"><h2>Esplora per piattaforma</h2><div class="platform-row">${platforms.map(p=>`<button class="platform-tile" data-platform="${escapeHTML(p.id)}">${escapeHTML(p.name)}</button>`).join('')}</div></section>`;
+      if (platforms.length) markup += `<section class="home-section"><h2>Esplora per piattaforma</h2>${homeRow('platform-row',platforms.map(p=>`<button class="platform-tile" data-platform="${escapeHTML(p.id)}">${escapeHTML(p.name)}</button>`).join(''))}</section>`;
       for (const section of data.sections || []) {
         if (!section.items?.length) continue;
         const top = /top.?10|ranking/i.test(section.id), continuing = /continu|resume/i.test(section.id);
-        markup += `<section class="home-section"><h2>${escapeHTML(section.title)}</h2><div class="media-row ${top ? 'top-ten' : ''} ${continuing ? 'continue-row' : ''}">${section.items.map((m,i)=>cardMarkup(m,{rank:top?i+1:0})).join('')}</div></section>`;
+        markup += `<section class="home-section"><h2>${escapeHTML(section.title)}</h2>${homeRow(`media-row ${top ? 'top-ten' : ''} ${continuing ? 'continue-row' : ''}`,section.items.map((m,i)=>cardMarkup(m,{rank:top?i+1:0})).join(''))}</section>`;
       }
       if (!(data.hero || []).length && !(data.sections || []).some(s=>s.items?.length)) markup += `<div class="home-empty"><h2>Non ci sono ancora titoli da mostrare</h2><p>Aggiungi i tuoi canali per consultare i cataloghi e cercare film e serie.</p><button class="button" data-nav="channels">I miei canali</button></div>`;
       if (data.errors?.length) markup += `<details class="home-error"><summary class="muted">Stato dei canali</summary>${data.errors.map(e=>`<p class="muted">${escapeHTML(e.name || 'Canale')}: ${escapeHTML(e.error)}</p>`).join('')}</details>`;
       $('#home-content').innerHTML = markup; renderHero(); hideBrokenImages($('#home-view'));
-      if ((data.hero || []).length > 1 && !matchMedia('(prefers-reduced-motion: reduce)').matches) heroTimer = setInterval(()=>{if(view==='home'&&!document.querySelector('dialog[open]')){heroIndex++;renderHero();}},7000);
+      for (const row of $$('.home-shelf > div')) {
+        shelfObserver.observe(row);
+        row.addEventListener('scroll',() => updateShelf(row),{passive:true});
+      }
+      if (!window.lumeTVFocus && (data.hero || []).length > 1 && !matchMedia('(prefers-reduced-motion: reduce)').matches) heroTimer = setInterval(() => {
+        if (view === 'home' && !$('#hero').matches(':focus-within,:hover') && !document.querySelector('dialog[open]')) {
+          heroIndex++; renderHero();
+        }
+      },7000);
     } catch (error) { if (request === catalogRequest) { $('#hero').hidden=true;$('#home-content').innerHTML=`<div class="home-empty"><h2>La videoteca non è disponibile</h2><p>${escapeHTML(error.message)}</p><button class="button" data-nav="channels">Controlla i canali</button></div>`; } }
   }
   async function loadDiscover(more=false) {
@@ -592,9 +1099,9 @@
     hideBrokenImages($('#collection-content'));
   }
   function actionDialog(title,body,onSubmit) {
-    const dialog=$('#action-dialog');dialog.classList.remove('image-dialog');$('#action-content').innerHTML=`<h2>${escapeHTML(title)}</h2><div id="action-error" class="message error" role="alert" hidden></div>${body}`;
+    const dialog=$('#action-dialog');dialog.classList.remove('image-dialog');$('#action-content').innerHTML=`<h2 id="action-title">${escapeHTML(title)}</h2><div id="action-error" class="message error" role="alert" hidden></div>${body}`;
     const form=dialog.querySelector('form');if(form&&onSubmit)form.onsubmit=async e=>{e.preventDefault();const button=form.querySelector('button[type=submit]');if(button)button.disabled=true;$('#action-error').hidden=true;try{await onSubmit(new FormData(form));if(dialog.open)dialog.close();}catch(error){showMessage($('#action-error'),error.message,true);}finally{if(button)button.disabled=false;}};
-    if(!dialog.open)dialog.showModal();dialog.querySelector('input,select,textarea')?.focus();
+    if(!dialog.open)dialog.showModal();dialog.querySelector('input,select,textarea,.source-button')?.focus();
   }
   function watchlistNameDialog(rename=false) {
     const list=watchlists.find(l=>l.id===activeWatchlist);if(rename&&!list)return;
@@ -678,7 +1185,31 @@
   async function loadTodayAlerts(){if(!calendarNotificationsEnabled()){calendarTimers.forEach(clearTimeout);calendarTimers=[];return;}const data=await api(`/api/calendar?date=${localDate()}`);scheduleCalendarAlerts(data.items||[]);}
   async function searchCalendar(query){$('#calendar-search-results').innerHTML=loadingMarkup('Cerco la serie…');try{const data=await api(`/api/calendar/search?${new URLSearchParams({q:query})}`);calendarShows=data.items||[];$('#calendar-search-results').innerHTML=calendarShows.length?`<div class="calendar-grid">${calendarShows.map((show,i)=>`<article class="calendar-item">${show.image?`<img src="${escapeHTML(imageURL(show.image))}" alt="">`:''}<div><h3>${escapeHTML(show.title)}</h3><button class="button secondary" data-follow-show="${i}">${calendarFollows().some(s=>String(s.id)===String(show.id))?'Non seguire più':'Segui serie'}</button><button class="button ghost" data-search-title="${escapeHTML(show.title)}">Cerca nei canali</button></div></article>`).join('')}</div>`:emptyMarkup('search','Nessuna serie trovata');hideBrokenImages($('#calendar-search-results'));}catch(error){$('#calendar-search-results').innerHTML=`<div class="message error">${escapeHTML(error.message)}</div>`;}}
   function formatTime(seconds){if(!Number.isFinite(seconds))return'0:00';const s=Math.max(0,Math.floor(seconds));return(s>=3600?`${Math.floor(s/3600)}:`:'')+`${Math.floor(s/60)%60}`.padStart(s>=3600?2:1,'0')+`:${String(s%60).padStart(2,'0')}`;}
-  function updatePlayerControls(){const video=$('#video');$('#video-position').textContent=formatTime(video.currentTime);$('#video-duration').textContent=formatTime(video.duration);$('#video-seek').value=video.duration>0?String(video.currentTime/video.duration*1000):'0';$('#video-play').innerHTML=video.paused?icon('play'):'<span aria-hidden="true">Ⅱ</span>';$('#video-play').setAttribute('aria-label',video.paused?'Riproduci':'Pausa');$('#video-mute').setAttribute('aria-pressed',String(video.muted));$('#video-volume').value=String(video.muted?0:video.volume);}
+  function seekVideo(position) {
+    const video = $('#video');
+    if (!Number.isFinite(position)) return;
+    const duration = Number.isFinite(video.duration) ? video.duration : Infinity;
+    video.currentTime = Math.max(0,Math.min(duration,position));
+    updatePlayerControls();
+  }
+  function updatePlayerControls() {
+    const video = $('#video'), seek = $('#video-seek');
+    if (currentPlayback && !video.error && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+      currentPlayback.position = video.currentTime;
+    }
+    $('#video-position').textContent = formatTime(video.currentTime);
+    $('#video-duration').textContent = formatTime(video.duration);
+    seek.value = video.duration > 0 ? String(video.currentTime / video.duration * 1000) : '0';
+    seek.style.setProperty('--played',`${Number(seek.value) / 10}%`);
+    seek.setAttribute('aria-valuetext',`${formatTime(video.currentTime)} / ${formatTime(video.duration)}`);
+    const play = $('#video-play'), mute = $('#video-mute');
+    play.querySelector('use').setAttribute('href',video.paused ? '#i-play' : '#i-pause');
+    play.setAttribute('aria-label',video.paused ? 'Riproduci' : 'Pausa');
+    mute.querySelector('use').setAttribute('href',video.muted ? '#i-muted' : '#i-volume');
+    mute.setAttribute('aria-pressed',String(video.muted));
+    mute.title = video.muted ? 'Riattiva audio' : 'Disattiva audio';
+    $('#video-volume').value = String(video.muted ? 0 : video.volume);
+  }
   function resetTrackControls(){for(const id of ['audio','subtitles','quality']){$(`#video-${id}`).innerHTML=id==='audio'?'<option value="0">Predefinita</option>':id==='quality'?'<option value="-1">Auto</option>':'<option value="-1">Disattivati</option>';$(`#video-${id}`).disabled=true;}}
   function updateTrackControls(){
     const video=$('#video'),audio=hls?.audioTracks||Array.from(video.audioTracks||[]),subs=hls?.subtitleTracks||Array.from(video.textTracks||[]),levels=hls?.levels||[];
@@ -690,17 +1221,43 @@
     $('#video-quality').innerHTML='<option value="-1">Auto</option>'+levels.map((level,i)=>`<option value="${i}">${escapeHTML(level.height?`${level.height}p`:`${Math.round((level.bitrate||0)/1000)} kb/s`)}</option>`).join('');$('#video-quality').disabled=levels.length<2;if(hls)$('#video-quality').value=String(hls.autoLevelEnabled?-1:hls.currentLevel);
   }
   function nextEpisode(){if(!currentPlayback?.media.episode||!detail?.episodes?.length)return null;const current=detail.episodes.findIndex(e=>e.url===currentPlayback.media.episode.url);return current>=0?detail.episodes[current+1]||null:null;}
-  async function playNextEpisode(){const episode=nextEpisode();if(!episode)return;await saveProgress();await resolveSource(episode,true);}
+  async function playNextEpisode(){const episode=nextEpisode();if(!episode)return;await resolveSource(episode,true);}
   async function markWatched(media){await api('/api/history',{media:mediaPayload(media),watched:true});toast('Titolo segnato come visto');}
   async function queueDownload(){if(!currentPlayback)return;const button=$('#download-source');setBusy(button,true,'Aggiungo…');try{await api('/api/downloads',{url:currentPlayback.source.url,referer:currentPlayback.referer,title:currentPlayback.media.title});toast('Download aggiunto alla coda');}catch(error){showMessage($('#player-message'),error.message,true);}finally{setBusy(button,false);}}
-  function openPlayerHosts(){if(!currentPlayback||currentPlayback.source.kind==='local')return;$('#video').pause();saveProgress();playerHosts=detail?.sources?.length?detail.sources:currentPlayback.media.episode?[currentPlayback.media.episode]:[currentPlayback.source];actionDialog('Sorgenti disponibili',`<p>${playerHosts.length} ${playerHosts.length===1?'sorgente disponibile':'sorgenti disponibili'} per questo titolo.</p><div class="source-list">${playerHosts.map((source,i)=>`<button class="source-button" data-player-host="${i}">${icon('play')}<span>${escapeHTML(source.label||`Sorgente ${i+1}`)}</span>${icon('arrow')}</button>`).join('')}</div>`);}
+  function openPlayerHosts() {
+    if (!currentPlayback?.hosts.length) return;
+    actionDialog('Sorgenti disponibili',`<div class="source-list">${currentPlayback.hosts.map((source,i) =>
+      `<button class="source-button" data-player-host="${i}">${icon('play')}<span>${escapeHTML(source.label || `Sorgente ${i+1}`)}</span>${icon('arrow')}</button>`).join('')}</div>`);
+  }
   async function handleAction(action){
     if(action==='calendar-notifications'){if(calendarNotificationsEnabled()){localStorage.setItem(calendarStorageKey('notifications'),'false');calendarTimers.forEach(clearTimeout);calendarTimers=[];}else{if(!('Notification'in window))throw new Error('Questo browser non supporta le notifiche.');const permission=await Notification.requestPermission();if(permission!=='granted')throw new Error('Le notifiche non sono state abilitate nel browser.');localStorage.setItem(calendarStorageKey('notifications'),'true');await loadTodayAlerts();}renderCalendarNotifications();return;}
     if(action==='profile-create'||action==='profile-rename'){const renaming=action==='profile-rename',profile=profiles.find(p=>p.id===activeProfile);actionDialog(renaming?'Rinomina profilo':'Nuovo profilo locale',`<form><label>Nome<input name="name" maxlength="60" required value="${escapeHTML(renaming?profile?.name||'':'')}"></label><button class="button" type="submit">Salva</button></form>`,async form=>{await api('/api/profiles',{action:renaming?'rename':'create',...(renaming?{id:activeProfile}:{}),name:form.get('name')});await loadSettingsView();toast('Profilo salvato');});return;}
     if(action==='profile-delete'){actionDialog('Elimina profilo locale',`<form><p>Verranno eliminati i dati del profilo scelto. Il profilo attivo non può essere eliminato.</p><select name="id">${profiles.filter(p=>p.id!==activeProfile).map(p=>`<option value="${escapeHTML(p.id)}">${escapeHTML(p.name)}</option>`).join('')}</select><button class="button danger" type="submit">Elimina profilo</button></form>`,async form=>{await api('/api/profiles',{id:form.get('id')},'DELETE');await loadSettingsView();});return;}
-    if(action==='detail-play'){const target=$('#detail-episode-section')||$('#detail-source-section');if(target){target.scrollIntoView({behavior:matchMedia('(prefers-reduced-motion:reduce)').matches?'auto':'smooth',block:'start'});target.querySelector('button')?.focus();}else toast('Nessuna sorgente disponibile per questo titolo.',true);}
+    if (action === 'detail-hosts') {
+      actionDialog('Sorgenti disponibili',`<div class="source-list">${sourceButtons(detail.sources)}</div>`);
+    } else if (action === 'detail-play') {
+      const target = $('#detail-episode-section') || $('#detail-source-section');
+      if (!target) {
+        exitPlayerFullscreen();
+        showMessage($('#source-feedback'),detail.error || 'Nessuna sorgente disponibile per questo titolo.',true);
+        $('#source-feedback').scrollIntoView({block:'nearest'});
+      } else if (!detail.episodes?.length) {
+        const playback = resolveSource(detail.sources[0],false,true);
+        if (!$('#player-dialog').open) $('#source-feedback').scrollIntoView({block:'nearest'});
+        await playback;
+      } else {
+        target.scrollIntoView({block:'start'});
+        target.querySelector('select,button')?.focus({preventScroll:true});
+      }
+    }
+    else if(action==='detail-menu') {
+      actionDialog('Azioni del titolo','<div class="source-list"><button class="source-button" data-action="detail-watchlist">Aggiungi a una lista</button><button class="source-button" data-action="detail-watched">Segna come visto</button></div>');
+    }
     else if(action==='detail-watchlist')await addToWatchlist();
-    else if(action==='detail-watched')await markWatched(detail);
+    else if(action==='detail-watched') {
+      $('#action-dialog').close();
+      await markWatched(detail);
+    }
     else if(action==='detail-trailer'){
       const trailer=detail?.trailer;if(!trailer?.url)return;
       if(['video','hls'].includes(trailer.kind))await playResolved(trailer,{title:`${detail.title} · Trailer`,url:trailer.url,kind:'trailer'},detail.url);
@@ -716,20 +1273,62 @@
   }
   async function channelDialog(kind){
     const list=kind==='list';
-    actionDialog(list?'Imposta lista canali automatica':'Aggiungi canale',`<form><p>${list?'La lista verrà aggiornata automaticamente all’avvio, quando l’ultimo aggiornamento supera le 6 ore.':'Inserisci uno o più collegamenti, uno per riga.'}</p><label>${list?'Indirizzo della lista':'Indirizzi'}${list?`<input name="urls" type="url" value="${escapeHTML(state.list_url||LIST_URL)}" required>`:'<textarea name="urls" rows="5" required placeholder="https://…"></textarea>'}</label><button class="button" type="submit">${list?'Salva e aggiorna':'Inserisci'}</button></form>`,async form=>{for(const url of String(form.get('urls')).split(/\r?\n/).map(s=>s.trim()).filter(Boolean))applyState(await api('/api/channels',{url}));await reloadState();if(view==='channels')renderChannels();toast('Canali aggiornati');});
+    actionDialog(list?'Imposta lista canali automatica':'Aggiungi canale',`<form><p>${list?'Lume controlla la lista all’apertura e ogni sei ore. Se la fonte non risponde, conserva i canali salvati e riprova.':'Inserisci uno o più collegamenti, uno per riga.'}</p><label>${list?'Indirizzo della lista':'Indirizzi'}${list?`<input name="urls" type="url" value="${escapeHTML(state.list_url||LIST_URL)}" required>`:'<textarea name="urls" rows="5" required placeholder="https://…"></textarea>'}</label><button class="button" type="submit">${list?'Salva e aggiorna':'Inserisci'}</button></form>`,async form=>{for(const url of String(form.get('urls')).split(/\r?\n/).map(s=>s.trim()).filter(Boolean))applyState(await api('/api/channels',{url,automatic:list}));toast('Canali aggiornati');});
   }
   function integrationDialog(id){const service=integrations.find(s=>s.id===id);if(!service)return;actionDialog(service.name,`<form><p>${service.id==='trakt'?'Inserisci un access token OAuth già ottenuto e il client ID della tua app Trakt. Lume non usa le credenziali di Veezie.':'Inserisci il token del tuo account. Verrà verificato dal servizio e conservato cifrato sul computer.'}</p><label for="integration-token">${service.id==='trakt'?'Access token OAuth':'API token'}</label><input id="integration-token" name="token" type="password" autocomplete="new-password" required>${service.requires?.includes('client_id')?'<label for="integration-client">Client ID della tua app</label><input id="integration-client" name="client_id" type="text" autocomplete="off" required>':''}<div class="actions">${service.connected?`<button class="button danger" type="button" data-integration-disconnect="${escapeHTML(service.id)}">Scollega</button>`:''}<button class="button" type="submit">${service.connected?'Aggiorna credenziali':'Verifica e collega'}</button></div></form>`,async form=>{const data={token:String(form.get('token')||''),...(form.has('client_id')?{client_id:String(form.get('client_id'))}:{})};await api(`/api/integrations/${encodeURIComponent(id)}/connect`,data);await loadSettingsView();toast('Connessione verificata');});}
   function showGallery(index){const images=detail?.galleries||[];if(!images.length)return;galleryIndex=(index+images.length)%images.length;const image=images[galleryIndex];actionDialog(detail.title,`<img class="gallery-full" src="${escapeHTML(imageURL(typeof image==='string'?image:image.url))}" alt="Immagine ${galleryIndex+1} di ${escapeHTML(detail.title)}"><div class="actions gallery-navigation"><button class="button ghost" data-gallery="${galleryIndex-1}">Precedente</button><span>${galleryIndex+1} / ${images.length}</span><button class="button ghost" data-gallery="${galleryIndex+1}">Successiva</button></div>`);$('#action-dialog').classList.add('image-dialog');}
   document.addEventListener('click',async event => {
     const nav = event.target.closest('[data-nav]');
-    if (nav) { event.preventDefault(); if($('#action-dialog').open)$('#action-dialog').close();if($('#detail-dialog').open)$('#detail-dialog').close();await navigate(nav.dataset.nav);nav.blur();$('#content').focus({preventScroll:true}); return; }
+    if (nav) {
+      event.preventDefault();
+      if ($('#action-dialog').open) $('#action-dialog').close();
+      if ($('#detail-dialog').open) $('#detail-dialog').close();
+      if (nav.dataset.nav === 'search') {
+        $('#search-dialog').showModal();
+        return;
+      }
+      await navigate(nav.dataset.nav);
+      if (!window.lumeTVFocus) $('#content').focus({preventScroll:true});
+      return;
+    }
+    const searchType = event.target.closest('[data-search-kind]');
+    if (searchType) {
+      searchOrigin = {
+        view, scroll:window.scrollY, channel, heroIndex,
+        shelves:$$('.home-shelf > div').map(row => row.scrollLeft)
+      };
+      searchKind = searchType.dataset.searchKind;
+      query = searchYear = '';
+      $('#search-form').reset();
+      channel = view === 'catalog' ? channel : '';
+      $('#channel-select').value = channel;
+      $('#search-dialog').close();
+      await navigate('search');
+      if (window.lumeTVFocus) window.lumeTVFocus($('#search-input'));
+      else $('#search-input').focus({preventScroll:true});
+      return;
+    }
     const media = event.target.closest('[data-media]');
     if (media) {
       const selectedMedia=items[Number(media.dataset.media)];if(!selectedMedia)return;
-      if(selectionMode&&media.classList.contains('collection-card')){selected.has(selectedMedia.url)?selected.delete(selectedMedia.url):selected.add(selectedMedia.url);renderCollection();return;}
+      if (selectionMode && media.classList.contains('collection-card')) {
+        selected.has(selectedMedia.url) ? selected.delete(selectedMedia.url) : selected.add(selectedMedia.url);
+        renderCollection();
+        if (window.lumeTVFocus) $(`.collection-card[data-media="${media.dataset.media}"]`)?.focus();
+        return;
+      }
       if(selectedMedia.kind==='local'||selectedMedia.url?.startsWith('/api/local/file?'))await playResolved({url:selectedMedia.url,kind:'local',label:'FILE LOCALE'},selectedMedia,'');
-      else if(selectedMedia.episode){await openDetail({...selectedMedia,url:selectedMedia.series_url||selectedMedia.url,title:selectedMedia.title.split(' · ')[0]});const episode=detail.episodes?.find(e=>e.url===selectedMedia.episode.url||e.label===selectedMedia.episode.label)||selectedMedia.episode;await resolveSource(episode,true);}
-      else await openDetail(selectedMedia);return;
+      else if (selectedMedia.episode) {
+        enterPlayerFullscreen();
+        if (!await openDetail({...selectedMedia,url:selectedMedia.series_url||selectedMedia.url,title:selectedMedia.title.split(' · ')[0]})) return;
+        const episode = detail.episodes?.find(e => e.url === selectedMedia.episode.url || e.label === selectedMedia.episode.label) || selectedMedia.episode;
+        await resolveSource(episode,true);
+      } else {
+        const autoPlay = media.hasAttribute('data-start-title') || media.closest('.continue-row');
+        if (autoPlay && !isSeries(selectedMedia)) enterPlayerFullscreen();
+        if (await openDetail(selectedMedia) && autoPlay) await handleAction('detail-play');
+      }
+      return;
     }
     const close = event.target.closest('[data-close]');
     if (close) { $(`#${close.dataset.close}`).close(); return; }
@@ -744,17 +1343,62 @@
     }
     if (event.target.closest('#favorite-button')) { await toggleFavorite(); return; }
     const source = event.target.closest('[data-source]');
-    if (source) { if($('#action-dialog').open)$('#action-dialog').close();await resolveSource(detail.sources[Number(source.dataset.source)]); return; }
+    if (source) {
+      if ($('#action-dialog').open) $('#action-dialog').close();
+      const playback = resolveSource(detail.sources[Number(source.dataset.source)]);
+      $('#source-feedback').scrollIntoView({block:'nearest'});
+      await playback;
+      return;
+    }
     const episode = event.target.closest('[data-episode]');
     if (episode) { await resolveSource(detail.episodes[Number(episode.dataset.episode)],true); return; }
-    const episodeSource = event.target.closest('[data-episode-source]');
-    if (episodeSource) { await resolveEpisodeSource(detail.episodeSources[Number(episodeSource.dataset.episodeSource)]); return; }
     const resolved = event.target.closest('[data-resolved]');
-    if (resolved) await playResolved(detail.resolvedSources[Number(resolved.dataset.resolved)],detail.resolvedMedia,detail.resolvedReferer);
+    if (resolved) {
+      await playResolved(detail.resolvedSources[Number(resolved.dataset.resolved)],detail.resolvedMedia,detail.resolvedReferer,{request:sourceRequest});
+    }
   });
+  let heroTouchStart;
+  $('#hero').addEventListener('touchstart',event => {
+    heroTouchStart = event.touches.length === 1 && !event.target.closest('button') ? event.touches[0] : null;
+  },{passive:true});
+  $('#hero').addEventListener('touchend',event => {
+    const start = heroTouchStart;
+    heroTouchStart = null;
+    const count = homeData?.hero?.length || 0;
+    if (!start || count < 2) return;
+    const end = event.changedTouches[0], dx = end.clientX - start.clientX;
+    if (Math.abs(dx) < 48 || Math.abs(dx) < Math.abs(end.clientY - start.clientY)) return;
+    heroIndex = (heroIndex + (dx < 0 ? 1 : -1) + count) % count;
+    renderHero();
+  },{passive:true});
+
   $('#search-form').addEventListener('submit',async event => {
-    event.preventDefault(); query = $('#search-input').value.trim();
+    event.preventDefault();
+    query = $('#search-input').value.trim();
+    searchYear = $('#search-year').value;
+    if (query.length < 2) { $('#search-input').focus(); return; }
     await navigate('search');
+    if (window.lumeTVFocus && view === 'search') $('#media-grid .media-card')?.focus();
+  });
+  $('#search-clear').addEventListener('click',async () => {
+    $('#search-form').reset();
+    query = searchYear = '';
+    await navigate('search');
+    if (window.lumeTVFocus) window.lumeTVFocus($('#search-input'));
+    else $('#search-input').focus();
+  });
+  $('#search-back').addEventListener('click',async () => {
+    const origin = searchOrigin;
+    searchOrigin = null;
+    channel = origin?.channel || '';
+    $('#channel-select').value = channel;
+    await navigate(origin?.view || 'home');
+    if (view === 'home' && origin) {
+      if (origin.heroIndex) { heroIndex = origin.heroIndex; renderHero(); }
+      $$('.home-shelf > div').forEach((row,i) => { row.scrollLeft = origin.shelves?.[i] || 0; });
+    }
+    window.scrollTo({top:origin?.scroll || 0,behavior:'instant'});
+    $(document.documentElement.classList.contains('tv-mode') ? '.rail-link[data-nav="search"]' : '#content').focus({preventScroll:true});
   });
   $('#channel-select').addEventListener('change',async event => { channel = event.target.value; await navigate(view); });
   $('#refresh-catalog').addEventListener('click',async () => { if (view === 'search' && query) await loadSearch(); else await loadCatalog(); });
@@ -763,28 +1407,68 @@
   $('#list-form').addEventListener('submit',async event => {
     event.preventDefault();
     const url = $('#list-url').value.trim();
-    if (url) await addChannels([url],$('#import-list'));
+    if (!url) return;
+    const button = $('#import-list');
+    setBusy(button,true,'Aggiorno la lista…');
+    try {
+      applyState(await api('/api/channels',{url,automatic:true}));
+      showMessage($('#channels-message'),'Lista automatica aggiornata.');
+    } catch (error) { showMessage($('#channels-message'),error.message,true); }
+    finally { setBusy(button,false); }
   });
   $('#manual-form').addEventListener('submit',async event => {
     event.preventDefault();
     const urls = [...new Set($('#manual-urls').value.split(/\r?\n/).map(url => url.trim()).filter(Boolean))];
     if (urls.length) await addChannels(urls,$('#add-channel'));
   });
-  $('#detail-dialog').addEventListener('close',() => { detailRequest++; sourceRequest++; });
-  $('#player-dialog').addEventListener('close',() => {
-    saveProgress(); destroyVideo(); currentPlayback = null; renderGrid();
+  $('#detail-dialog').addEventListener('close',() => {
+    detailRequest++;
+    sourceRequest++;
+    if (!$('#player-dialog').open) exitPlayerFullscreen();
+    const previous = detailFocus;
+    detailFocus = null;
+    if (previous?.view === view && !document.querySelector('dialog[open]')) {
+      const opener = previous.opener.isConnected ? previous.opener : $(`#media-grid [data-media="${previous.index}"]`);
+      if (opener?.getClientRects().length) window.lumeTVFocus(opener);
+    }
   });
-  $('#video').addEventListener('pause',() => saveProgress());
+  $('#player-dialog').addEventListener('close',() => {
+    sourceRequest++;
+    exitPlayerFullscreen();
+    saveProgress(true); destroyVideo(); currentPlayback = null; renderGrid();
+  });
+  $('#video').addEventListener('pause',() => saveProgress(true));
   $('#mpv-button').addEventListener('click',launchMPV);
-  $('#fullscreen-button').addEventListener('click',async () => {
-    try { if ($('#video-frame').requestFullscreen) await $('#video-frame').requestFullscreen(); else toast('Schermo intero non disponibile in questo browser.',true); }
-    catch { toast('Non è stato possibile aprire lo schermo intero.',true); }
+  $('#fullscreen-button').addEventListener('click',() => {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else enterPlayerFullscreen();
   });
   document.addEventListener('click',async event=>{
     try{
-      const hero=event.target.closest('[data-hero]');if(hero){heroIndex=Number(hero.dataset.hero);renderHero();return;}
+      const hero = event.target.closest('[data-hero]');
+      if (hero) {
+        heroIndex = Number(hero.dataset.hero);
+        renderHero();
+        $(`[data-hero="${heroIndex}"]`).focus({preventScroll:true});
+        return;
+      }
+      const arrow = event.target.closest('[data-shelf-step]');
+      if (arrow) {
+        const row = arrow.parentElement.firstElementChild;
+        row.scrollBy({left:Number(arrow.dataset.shelfStep) * row.clientWidth,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'});
+        return;
+      }
       if(event.target.closest('#player-hosts')){openPlayerHosts();return;}
-      const playerHost=event.target.closest('[data-player-host]');if(playerHost){const source=playerHosts[Number(playerHost.dataset.playerHost)];$('#action-dialog').close();await resolveSource(source,Boolean(currentPlayback?.media.episode));return;}
+      const playerHost = event.target.closest('[data-player-host]');
+      if (playerHost && currentPlayback) {
+        const {hosts,media,hostReferer} = currentPlayback;
+        const request = ++sourceRequest;
+        $('#action-dialog').close();
+        showMessage($('#player-message'),'Controllo la sorgente video…');
+        try { await playFromHosts([hosts[Number(playerHost.dataset.playerHost)]],hosts,media,hostReferer,request); }
+        catch (error) { if (request === sourceRequest) showMessage($('#player-message'),error.message,true); }
+        return;
+      }
       const platform=event.target.closest('[data-platform]');if(platform){await navigate('discover');$('#discover-platform').value=platform.dataset.platform;await loadDiscover();return;}
       const category=event.target.closest('[data-category]');if(category){$('#discover-genre').value=category.dataset.category;await loadDiscover();return;}
       if(event.target.closest('#toggle-discover-filters')){discoverFiltersVisible=!discoverFiltersVisible;$('#discover-filters').hidden=!discoverFiltersVisible;return;}
@@ -793,7 +1477,7 @@
       const channelAction=event.target.closest('[data-channel-dialog]');if(channelAction){await channelDialog(channelAction.dataset.channelDialog);return;}
       const integration=event.target.closest('[data-integration]');if(integration){integrationDialog(integration.dataset.integration);return;}
       const disconnect=event.target.closest('[data-integration-disconnect]');if(disconnect){await api(`/api/integrations/${encodeURIComponent(disconnect.dataset.integrationDisconnect)}`,{},'DELETE');$('#action-dialog').close();await loadSettingsView();toast('Servizio scollegato');return;}
-      const integrateSource=event.target.closest('[data-integration-resolve]');if(integrateSource){const source=detail?.sources?.[Number(integrateSource.dataset.hostIndex)];if(!source)return;const request=++sourceRequest;showMessage($('#source-feedback'),'Risolvo il collegamento con il servizio scelto…');const result=await api(`/api/integrations/${encodeURIComponent(integrateSource.dataset.integrationResolve)}/resolve`,{url:source.url});if(request!==sourceRequest)return;if(!result.sources?.length)throw new Error(result.error||'Il servizio non ha restituito un video riproducibile.');detail.resolvedSources=result.sources;detail.resolvedMedia=detail;detail.resolvedReferer=detail.url;$('#source-feedback').hidden=true;if(result.sources.length===1)await playResolved(result.sources[0],detail,detail.url);else $('#resolved-sources').innerHTML=`<div class="source-list">${sourceButtons(result.sources,true)}</div>`;return;}
+      const integrateSource=event.target.closest('[data-integration-resolve]');if(integrateSource){const source=detail?.sources?.[Number(integrateSource.dataset.hostIndex)];if(!source)return;if($('#action-dialog').open)$('#action-dialog').close();const request=++sourceRequest;showMessage($('#source-feedback'),'Risolvo il collegamento con il servizio scelto…');const result=await api(`/api/integrations/${encodeURIComponent(integrateSource.dataset.integrationResolve)}/resolve`,{url:source.url});if(request!==sourceRequest)return;if(!result.sources?.length)throw new Error(result.error||'Il servizio non ha restituito un video riproducibile.');detail.resolvedSources=result.sources;detail.resolvedMedia=detail;detail.resolvedReferer=detail.url;$('#source-feedback').hidden=true;if(result.sources.length===1)await playResolved(result.sources[0],detail,detail.url);else $('#resolved-sources').innerHTML=`<div class="source-list">${sourceButtons(result.sources,true)}</div>`;return;}
       if(event.target.closest('#player-trakt')){if(!currentPlayback)return;const video=$('#video');await api('/api/integrations/trakt/scrobble',{media:currentPlayback.media,position:video.currentTime,duration:video.duration});toast('Avanzamento sincronizzato su Trakt');return;}
       const gallery=event.target.closest('[data-gallery]');if(gallery){showGallery(Number(gallery.dataset.gallery));return;}
       const calendarTab=event.target.closest('[data-calendar-tab]');if(calendarTab){calendarView=calendarTab.dataset.calendarTab;await loadCalendar();return;}
@@ -801,8 +1485,8 @@
       const followEpisode=event.target.closest('[data-follow-episode]');if(followEpisode){const episode=calendarItems[Number(followEpisode.dataset.followEpisode)];toggleCalendarFollow({id:episode.show_id,title:episode.title});await loadCalendar();return;}
       const unfollow=event.target.closest('[data-unfollow-show]');if(unfollow){const show=calendarFollows().find(s=>String(s.id)===unfollow.dataset.unfollowShow);if(show)toggleCalendarFollow(show);renderCalendarNotifications();return;}
       const similar=event.target.closest('[data-similar]');if(similar){const media=detail.similar[Number(similar.dataset.similar)];await openDetail(media);return;}
-      const seek=event.target.closest('[data-seek]');if(seek){const video=$('#video');video.currentTime=Math.max(0,Math.min(Number.isFinite(video.duration)?video.duration:Infinity,video.currentTime+Number(seek.dataset.seek)));return;}
-      const search=event.target.closest('[data-search-title]');if(search){query=search.dataset.searchTitle;$('#search-input').value=query;await navigate('search');return;}
+      const seek=event.target.closest('[data-seek]');if(seek){seekVideo($('#video').currentTime+Number(seek.dataset.seek));return;}
+      const search=event.target.closest('[data-search-title]');if(search){searchOrigin={view,scroll:window.scrollY,channel};searchKind='series';searchYear='';channel='';$('#channel-select').value='';$('#search-form').reset();query=search.dataset.searchTitle;$('#search-input').value=query;await navigate('search');return;}
       const cancel=event.target.closest('[data-download-cancel]');if(cancel){await api('/api/downloads',{id:cancel.dataset.downloadCancel,...(cancel.dataset.downloadDone==='true'?{clear:true}:{})},'DELETE');await loadDownloads();return;}
       const removeFolder=event.target.closest('[data-remove-folder]');if(removeFolder){libraryData=await api('/api/library',{path:removeFolder.dataset.removeFolder},'DELETE');renderLibrary();return;}
       const rename=event.target.closest('[data-list-rename]');if(rename){$('#action-dialog').close();watchlistNameDialog(true);return;}
@@ -838,32 +1522,55 @@
     const file=event.target.files[0];if(!file)return;
     try{if(file.size>10*1024*1024)throw new Error('Il backup supera il limite di 10 MB.');const backup=JSON.parse(await file.text());actionDialog('Importa backup','<form><p>Il backup verrà unito ai dati attuali. Il server verifica il contenuto e conserva una copia dei dati precedenti.</p><button class="button" type="submit">Importa e unisci</button></form>',async()=>{await api('/api/backup',{backup,mode:'merge'});await reloadState();await fetchSettings();toast('Backup importato');if(view==='settings')renderSettings();});}catch(error){toast(error.message,true);}event.target.value='';
   });
-  $('#video-play').addEventListener('click',()=>{const video=$('#video');if(video.paused)video.play().catch(error=>showMessage($('#player-message'),error.message,true));else video.pause();});
+  $('#video-play').addEventListener('click',()=>{
+    const video=$('#video');
+    if ($('#video-frame').classList.contains('media-failed') && currentPlayback?.hosts?.length) {
+      const {hosts,media,hostReferer} = currentPlayback;
+      const resume = video.currentTime || state.progress[media.url]?.position || 0;
+      const request = ++sourceRequest;
+      showMessage($('#player-message'),'Ripristino la riproduzione…');
+      playFromHosts(hosts,hosts,media,hostReferer,request,{request,resume,attempted:new Set(),freshAll:true}).catch(error=>showMessage($('#player-message'),error.message,true));
+      return;
+    }
+    if(video.paused)video.play().catch(error=>showMessage($('#player-message'),error.message,true));else video.pause();
+  });
   $('#video-mute').addEventListener('click',()=>{const video=$('#video');video.muted=!video.muted;updatePlayerControls();});
   $('#video-volume').addEventListener('input',event=>{const video=$('#video');video.volume=Number(event.target.value);video.muted=video.volume===0;updatePlayerControls();});
-  $('#video-seek').addEventListener('input',event=>{const video=$('#video');if(Number.isFinite(video.duration))video.currentTime=Number(event.target.value)/1000*video.duration;updatePlayerControls();});
+  $('#video-seek').addEventListener('input',event=>seekVideo(Number(event.target.value)/1000*$('#video').duration));
   $('#video-speed').addEventListener('change',event=>{$('#video').playbackRate=Number(event.target.value);});
   $('#video-audio').addEventListener('change',event=>{if(hls)hls.audioTrack=Number(event.target.value);else Array.from($('#video').audioTracks||[]).forEach((track,i)=>track.enabled=i===Number(event.target.value));});
   $('#video-subtitles').addEventListener('change',event=>{if(hls){hls.subtitleTrack=Number(event.target.value);hls.subtitleDisplay=Number(event.target.value)>=0;}else Array.from($('#video').textTracks||[]).forEach((track,i)=>track.mode=i===Number(event.target.value)?'showing':'disabled');});
   $('#video-quality').addEventListener('change',event=>{if(hls)hls.currentLevel=Number(event.target.value);});
-  for(const name of ['timeupdate','play','pause','volumechange','durationchange'])$('#video').addEventListener(name,updatePlayerControls);
-  $('#video').addEventListener('ended',async()=>{if(currentPlayback&&currentPlayback.media.kind!=='trailer')try{await api('/api/history',{media:currentPlayback.media,watched:true});if(settings.autoplay_next&&nextEpisode())await playNextEpisode();}catch(error){showMessage($('#player-message'),error.message,true);}});
+  for(const name of ['timeupdate','play','pause','volumechange','durationchange','seeking','seeked','loadedmetadata'])$('#video').addEventListener(name,updatePlayerControls);
+  $('#video').addEventListener('ended',async () => {
+    const playback = currentPlayback;
+    if (!playback || playback.media.kind === 'trailer') return;
+    try {
+      await api('/api/history',{media:playback.media,watched:true});
+      if (currentPlayback === playback && settings.autoplay_next && nextEpisode()) await playNextEpisode();
+    } catch (error) {
+      if (currentPlayback === playback) showMessage($('#player-message'),error.message,true);
+    }
+  });
   $('#next-episode').addEventListener('click',()=>playNextEpisode().catch(error=>showMessage($('#player-message'),error.message,true)));
   $('#download-source').addEventListener('click',queueDownload);
   $('#player-mark-watched').addEventListener('click',()=>{if(currentPlayback)markWatched(currentPlayback.media).catch(error=>toast(error.message,true));});
   document.addEventListener('keydown',event=>{
+    if(event.key==='Escape'&&view==='search'&&!document.querySelector('dialog[open]')){event.preventDefault();$('#search-back').click();return;}
     if(event.key==='Escape'&&$('#detail-dialog').open&&!$('#player-dialog').open&&!$('#action-dialog').open){$('#detail-dialog').close();event.preventDefault();return;}
     if($('#player-dialog').open&&event.key.toLowerCase()==='h'&&!event.target.closest('input,textarea,select')){event.preventDefault();openPlayerHosts();return;}
     if(!$('#player-dialog').open||event.target.closest('input,textarea,select,button'))return;
     const video=$('#video');
     if([' ','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','m','M','f','F'].includes(event.key))event.preventDefault();
-    if(event.key===' ')$('#video-play').click();else if(event.key==='ArrowLeft')video.currentTime=Math.max(0,video.currentTime-10);else if(event.key==='ArrowRight')video.currentTime=Math.min(Number.isFinite(video.duration)?video.duration:Infinity,video.currentTime+10);else if(event.key==='ArrowUp')video.volume=Math.min(1,video.volume+.05);else if(event.key==='ArrowDown')video.volume=Math.max(0,video.volume-.05);else if(event.key.toLowerCase()==='m')$('#video-mute').click();else if(event.key.toLowerCase()==='f')$('#fullscreen-button').click();
+    if(event.key===' ')$('#video-play').click();else if(event.key==='ArrowLeft')seekVideo(video.currentTime-10);else if(event.key==='ArrowRight')seekVideo(video.currentTime+10);else if(event.key==='ArrowUp')video.volume=Math.min(1,video.volume+.05);else if(event.key==='ArrowDown')video.volume=Math.max(0,video.volume-.05);else if(event.key.toLowerCase()==='m')$('#video-mute').click();else if(event.key.toLowerCase()==='f')$('#fullscreen-button').click();
   });
   window.addEventListener('pagehide',() => {
     if (!currentPlayback) return;
     const video = $('#video');
     if (video.currentTime > 1 && Number.isFinite(video.duration)) {
       const progress = {url:currentPlayback.media.url,position:video.currentTime,duration:video.duration,media:currentPlayback.media,...(currentPlayback.media.episode?{episode:currentPlayback.media.episode}:{})};
+      queueWatching(progress);
+      syncWatching(true).catch(() => {});
       if (window.LumeCloud) window.LumeCloud.request('/api/progress',progress).catch(()=>{});
       else navigator.sendBeacon('/api/progress',new Blob([JSON.stringify(progress)],{type:'application/json'}));
     }
@@ -872,13 +1579,35 @@
   window.addEventListener('resize',()=>{if(view==='settings')layoutSettingsMobile();});
   (async () => {
     try { await reloadState();
-      if(window.LumeCloud && !state.channels.length && !localStorage.getItem('lume-cloud-initialized')) {
-        showMessage($('#global-message'),'Preparo i canali della tua lista…');
-        try {applyState(await api('/api/channels',{url:LIST_URL}));localStorage.setItem('lume-cloud-initialized','1');}
-        catch(error){showMessage($('#global-message'),'La lista non si è caricata: '+error.message+'. Puoi importarla dalla sezione Canali.',true);}
-        if(state.channels.length)$('#global-message').hidden=true;
-      }
-      await fetchSettings(); await fetchOptionalState(); await refreshStaleList(); await navigate('home'); if(calendarNotificationsEnabled())loadTodayAlerts().catch(()=>{}); }
+      await fetchSettings();
+      await fetchOptionalState();
+      if (!state.channels.length) await refreshStaleList();
+      await navigate('home');
+      if (state.channels.length) syncWhileOpen();
+      setInterval(syncWhileOpen,LIST_RETRY_MS);
+      window.addEventListener('online',() => syncWhileOpen(true));
+      const refreshWatching = async () => {
+        if (document.hidden || currentPlayback) return;
+        const changed = await syncWatching().catch(watchingFailed);
+        if (changed && view === 'home' && !document.querySelector('dialog[open]')) {
+          const focused = document.activeElement;
+          const url = focused?.closest('[data-media]') ? items[Number(focused.closest('[data-media]').dataset.media)]?.url : null;
+          await loadHome();
+          if (url) {
+            const index = items.findIndex(item => item.url === url);
+            const target = $(`#home-content [data-media="${index}"]`);
+            if (target) (window.lumeTVFocus || (element => element.focus({preventScroll:true})))(target);
+          }
+        }
+      };
+      setInterval(refreshWatching,30000);
+      window.addEventListener('online',refreshWatching);
+      document.addEventListener('visibilitychange',() => {
+        if (document.hidden) saveProgress(true);
+        else refreshWatching();
+      });
+      if (calendarNotificationsEnabled()) loadTodayAlerts().catch(()=>{});
+    }
     catch (error) {
       showMessage($('#global-message'),`${window.LumeCloud?'Il servizio online':'Il server locale'} non risponde: ${error.message}`,true);
       items = []; renderGrid(); emptyState('failed',window.LumeCloud?'Controlla la connessione e ricarica la pagina.':'Ricarica la pagina o riavvia Lume dal collegamento sul computer.');

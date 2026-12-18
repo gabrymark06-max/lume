@@ -14,7 +14,7 @@
       const overlay = document.createElement('dialog');
       overlay.className = 'cloud-access';
       overlay.setAttribute('aria-labelledby','cloud-title');
-      overlay.innerHTML = '<form><div class="cloud-mark">L</div><p class="eyebrow">LA TUA VIDEOTECA, OVUNQUE</p><h1 id="cloud-title">Entra in Lume</h1><p>Inserisci il tuo codice privato per usare Lume su questo dispositivo.</p><label for="cloud-code">Codice di accesso</label><input id="cloud-code" type="password" autocomplete="current-password" required maxlength="100"><p id="cloud-error" role="alert" hidden></p><button class="button" type="submit">Entra</button><p class="form-note">Preferiti e avanzamento si salvano su questo dispositivo. Per trasferirli usa Esporta e Importa backup nelle impostazioni.</p></form>';
+      overlay.innerHTML = '<form><div class="cloud-mark">L</div><p class="eyebrow">LA TUA VIDEOTECA, OVUNQUE</p><h1 id="cloud-title">Entra in Lume</h1><p>Inserisci il tuo codice privato per usare Lume su questo dispositivo.</p><label for="cloud-code">Codice di accesso</label><input id="cloud-code" type="password" autocomplete="current-password" required maxlength="100"><p id="cloud-error" role="alert" hidden></p><button class="button" type="submit">Entra</button><p class="form-note">Continua a guardare e avanzamento si sincronizzano tra i dispositivi dello stesso profilo.</p></form>';
       document.body.append(overlay); overlay.showModal();
       overlay.addEventListener('cancel', e => e.preventDefault());
       overlay.querySelector('input').focus();
@@ -36,10 +36,7 @@
   const request = (path, data, method) => {
     const task = queue.then(async () => {
       await ready();
-      const response = await fetch('/api/cloud', {
-        method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({path,method:method || (data === undefined ? 'GET' : 'POST'),data:data || {},state})
-      });
+      const response = await send(path,data,method);
       if (response.status === 401) { readyPromise = null; await ready(); return requestRetry(path,data,method); }
       return consume(response);
     });
@@ -47,8 +44,29 @@
     return task;
   };
   async function requestRetry(path,data,method) {
-    const response = await fetch('/api/cloud',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path,method:method || (data===undefined?'GET':'POST'),data:data || {},state})});
-    return consume(response);
+    return consume(await send(path,data,method));
+  }
+  // Nell'app Android le pagine che Cloudflare nega a Vercel le scarica il dispositivo (risposta 409).
+  const relay = typeof window.LumeNative?.fetchPage === 'function';
+  const waiting = new Map();
+  let nextPage = 0;
+  window.__lumePage = (id,page) => { waiting.get(id)?.(page); waiting.delete(id); };
+  const nativePage = need => new Promise(resolve => {
+    const id = ++nextPage;
+    waiting.set(id,resolve);
+    window.LumeNative.fetchPage(id,need.url,JSON.stringify(need.headers || {}));
+  });
+  async function send(path,data,method) {
+    const pages = {};
+    for (let round = 0; round < 6; round++) {
+      const response = await fetch('/api/cloud',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({path,method:method || (data === undefined ? 'GET' : 'POST'),data:data || {},state,...(relay ? {relay:true,pages} : {})})});
+      if (response.status !== 409 || !relay) return response;
+      const need = ((await response.json()).need || []).filter(item => !(item.url in pages));
+      if (!need.length) break;
+      await Promise.all(need.map(async item => { pages[item.url] = await nativePage(item); }));
+    }
+    throw new Error('La sorgente nega l’accesso anche dal dispositivo. Riprova più tardi o prova un altro canale.');
   }
   async function consume(response) {
     let envelope;
@@ -61,7 +79,14 @@
     }
     return envelope.result;
   }
-  window.LumeCloud = {ready,request};
+  function setWatching(progress, history) {
+    state.progress = progress;
+    state.history = history;
+    const profile = state.profiles?.find(item => item.id === state.active_profile);
+    if (profile?.data) Object.assign(profile.data,{progress,history});
+    localStorage.setItem(storageKey,JSON.stringify(state));
+  }
+  window.LumeCloud = {ready,request,setWatching};
   document.documentElement.classList.add('cloud-mode');
   const footer = document.querySelector('.app-footer');
   if (footer) footer.textContent = 'Lume · La tua videoteca online. App indipendente, non affiliata a Veezie.st.';
